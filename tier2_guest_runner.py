@@ -10,11 +10,22 @@ import argparse, collections, json, os, pwd, shutil, signal, subprocess, sys, ti
 HEALTH_PORT = 3366
 TRACEE = os.path.expanduser("~hermes/tracee/dist/tracee")
 # Process lifecycle, real syscalls (return values), file I/O, and network-attempt events.
+# PLUS all 30 ATT&CK-mapped Tracee signatures (compiled into binary as of 2026-11-18 fix).
 EVENTS = [
+    # Raw events (generic detection via tier2_rules.py)
     "sched_process_fork", "sched_process_exec", "sched_process_exit", "execve",
     "openat", "security_file_open", "vfs_write", "unlink", "unlinkat", "rename", "renameat", "renameat2", "chmod", "fchmod", "fchmodat",
     "security_inode_unlink", "security_inode_rename",
     "connect", "security_socket_connect", "net_tcp_connect",
+    # Tracee's 30 ATT&CK-tagged signatures (direct detection)
+    "stdio_over_socket", "k8s_api_connection", "aslr_inspection", "proc_mem_code_injection",
+    "docker_abuse", "scheduled_task_mod", "ld_preload", "cgroup_notify_on_release",
+    "default_loader_mod", "sudoers_modification", "sched_debug_recon", "system_request_key_mod",
+    "cgroup_release_agent", "rcd_modification", "core_pattern_modification", "proc_kcore_read",
+    "proc_mem_access", "hidden_file_created", "anti_debugging", "ptrace_code_injection",
+    "process_vm_write_inject", "disk_mount", "dynamic_code_loading", "fileless_execution",
+    "illegitimate_shell", "kernel_module_loading", "k8s_cert_theft", "proc_fops_hooking",
+    "syscall_hooking", "dropped_executable",
 ]
 
 
