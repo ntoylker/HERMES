@@ -57,3 +57,8 @@ data/code_scripts_PAST/stage3_mvp_test_20260910_20_21_52/*.spec
 
 # Tier 2 generated output (probe + live-viewer runs; sample runs write beside their samples)
 tier2/runs/
+
+# re-exclude the hand-built ELF of the ransomware-simulation sample (PyInstaller, ~7MB): an incidental build artifact,
+# not pipeline output, and a working ransomware simulation should not be published. The tracked
+# TASK_003_ransomware_orchestrator.py is its source.
+data/code_scripts_PAST/ransomware_QWEN_1/TASK_003_ransomware_orchestrator

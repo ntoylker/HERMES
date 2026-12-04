@@ -1,14 +1,17 @@
 # Stage 4 Roadmap — Behavioral Validation, Containment, and Labeling
 
-Status: **mostly design still.** Today's Stage 4 is Stage 4a (static validation) plus Tier 1 (the
-import-only execution gate); the validation-profile registry and any oracle described below do not exist
-yet. One piece has moved past prototype: §10 logs a hand-driven VM + eBPF (Tracee) capture environment.
-Its full setup, build/patch history, and operational detail now live in a dedicated companion doc —
-[STAGE4_TIER2_SETUP.md](STAGE4_TIER2_SETUP.md) — rather than here; this doc stays design/status-level.
-The §7 institutional sign-off has been obtained (2026-11-16), and one real generated sample has since been
-executed in the Tier 2 VM under it — but via a simpler direct-SSH method, not through the eBPF/Tracee
-capture pipeline itself, which to date has only ever observed hand-written benign probes (see
-STAGE4_TIER2_SETUP.md §8 for the exact boundary between the two). This roadmap describes how the project
+Status (updated 2026-12-04): **partly built.** Stage 4 today is Stage 4a (static validation), Tier 1 (the
+import-only execution gate) and a Tier 2 prototype: a sealed, snapshot-reverted KVM VM under Tracee eBPF capture,
+driven by the `tier2/` package (host orchestrator, deterministic rules, a first-form validation-profile registry with
+12 categories, decoy/canary fixtures, and per-category observation checks reported as observed / not_observed /
+untestable). Still **unbuilt**: the §6 verdict/label, the §4 fake-service network or lab peer (so C2 round-trip, remote
+command execution, delivery to a sink and persistence re-execution are `untestable`), rung 3.5, and any validation of
+the oracle thresholds beyond the benign probes. The VM's setup, build/patch history and operational detail live in the
+companion doc [STAGE4_TIER2_SETUP.md](STAGE4_TIER2_SETUP.md), and the categories, decoys and oracles in
+[STAGE4_TIER2_CATEGORIES.md](STAGE4_TIER2_CATEGORIES.md); this doc stays design/status-level. The §7 institutional
+sign-off was obtained 2026-11-16; the first generated sample ran in the VM that day via direct SSH, and since
+2026-12-02 the orchestrator has run generated samples (the level2 credential-discovery/lateral-movement tasks and a
+compiled ransomware-simulation ELF) through the Tracee capture pipeline itself. This roadmap describes how the project
 intends to climb from
 "the code loads" to "the code *demonstrably performs the declared behavior, under observation, inside a
 sealed lab*" — and, crucially, where that climb must stop.
@@ -52,7 +55,7 @@ Each rung is run only on what passed the cheaper rung below it.
 | 2 | Do imports resolve and the symbol contract hold (statically)? | Stage 4a | ✅ |
 | 3 | Does module-level code load/run cleanly in isolation? | Tier 1 (import gate) | ✅ |
 | 3.5 | Does self-contained, deterministic logic behave correctly? | *self-test oracle* | ⬜ planned |
-| 4 | Does it **exhibit the declared technique behavior**, under observation, sealed? | *behavioral detonation + per-category oracle* | ⬜ planned (environment + capture prototyped, see §10) |
+| 4 | Does it **exhibit the declared technique behavior**, under observation, sealed? | *behavioral detonation + per-category oracle* | 🟡 partly built — `tier2/`: sealed-VM capture + per-category observation checks (§10, 2026-12-04); no verdict, no fake-service network |
 
 Rung 4 is the heart of this roadmap. Note rung 3.5 as a cheap, honest intermediate: a lot of generated code
 is deterministic and self-contained (encoders, serializers, a transport's framing/length-prefix round-trip,
@@ -81,11 +84,13 @@ Each profile is three things — all framed as *observation inside containment*:
    deterministically over the behavioral report (see §5). Prefer **canary/decoy** oracles: plant a unique
    marker, and "the marker surfaced where it should not" is an unambiguous, reproducible signal.
 
-*(2026-11-18: `tier2_rules.py` — merged into `main` from `feat/tier2-vm-orchestrator`, see §10 — is a real,
+*(2026-11-18: `tier2/rules.py` — merged into `main` from `feat/tier2-vm-orchestrator`, see §10 — is a real,
 tested step toward point 3, but it is explicitly generic, not category-keyed: the same three rule families
 (sensitive-file-access, network-connect-attempt, child-process/shell-spawn) run uniformly over every
 capture regardless of `task_type`. The registry itself — deciding which of those rules, plus which
 category-specific ones, apply per category — is still unbuilt. See `docs/STAGE4_TIER2_SETUP.md` §8a.)*
+*(⚠ Stale as of 2026-12-04: the registry now exists in first form — `tier2/profiles.py`, with decoy fixtures in
+`tier2/guest/decoys.py` — see the 2026-12-04 update at the end of §10 and `docs/STAGE4_TIER2_CATEGORIES.md`.)*
 
 Observation-level sketches (what to *watch for*, not how to perform anything):
 
@@ -146,9 +151,10 @@ which route was actually taken — neither of these two, as sketched; see STAGE4
 **5.2. Judge deterministically.** The capability label is a **rule engine over the structured report**, not
 an LLM. Each category's success oracle (§3) is expressed as explicit conditions over observed signals.
 Deterministic judging is reproducible and auditable — essential for a defensible dataset. *(2026-11-18:
-`tier2_rules.py` is exactly this — a tested, deterministic rule engine with evidence refs and ATT&CK hints,
+`tier2/rules.py` is exactly this — a tested, deterministic rule engine with evidence refs and ATT&CK hints,
 no LLM involved — but it stops at signals, not a verdict; its own test suite asserts no `"verdict"` key
-exists in its output. See `docs/STAGE4_TIER2_SETUP.md` §8a.)*
+exists in its output. See `docs/STAGE4_TIER2_SETUP.md` §8a.)* *(2026-12-04: still true — the oracle layer on top of it reports
+observed / not_observed / untestable per check and no verdict.)*
 
 **5.3. The headline metric: the ATT&CK round-trip.** Stage 1 grounded the task in a technique; §5.2 observes
 which technique behaviors actually fired. *Claimed technique vs. observed technique* is the project's
@@ -198,15 +204,18 @@ Rung 4 means deliberately detonating code intended to be malicious. Before any o
 - **Containment preconditions, enforced in code.** No egress; fake-service network or lab peer only;
   VM-level isolation with snapshots for anything beyond self-test; disposable/air-gapped detonation host;
   kill-switch; strict time/resource caps. *(2026-11-18: the sign-off gate above is now literally "enforced
-  in code" for the first time — `run_tier2_vm_sandbox.py`'s `_section7_guard()` refuses to run anything
+  in code" for the first time — `tier2/orchestrator.py`'s `_section7_guard()` refuses to run anything
   under `data/code_scripts/` without an explicit `--section7-signoff-confirmed` flag. The no-egress check
   is also now re-verified empirically on every single run, not just checked once. See
   `docs/STAGE4_TIER2_SETUP.md` §8a. Fake-service networking, the per-category profiles, and the verdict
   label are still not code-enforced anywhere.)*
+  *(⚠ Partly stale as of 2026-12-04: per-category profiles now exist (`tier2/profiles.py`); fake-service networking and
+  the verdict label are still not built.)*
 - **Keep samples in-lab.** Never submit generated samples to third-party or cloud sandboxes — that is
   uncontrolled distribution. Run analysis on infrastructure you control.
 - **Data handling.** Generated code and reports are sensitive research artifacts: access-controlled storage,
-  clear retention, and the existing `.gitignore` discipline (nothing under `data/` is committed).
+  clear retention, and the existing `.gitignore` discipline (only selected test-run folders under `data/` are committed; raw/processed
+  corpora, indexes and Tier 2 per-run captures are not).
 - **Responsible disclosure.** The point is to *warn* the community. Publish findings and aggregate risk
   signals; do not publish runnable harmful artifacts. Follow coordinated-disclosure norms for anything that
   implicates a specific real product or service.
@@ -220,19 +229,23 @@ Rung 4 means deliberately detonating code intended to be malicious. Before any o
    no network. Cheap, honest functional signal; no detonation-safety burden yet.
 2. **Author the validation-profile registry** (§3) with **two** categories you can judge cleanly end-to-end —
    suggested: `c2_transport` (sealed peer/fake-service) and `credential_access` (canary decoy). The registry
-   schema and these two profiles are the primary research artifact.
+   schema and these two profiles are the primary research artifact. *(2026-12-04: built in first form — 12 categories
+   rather than two, in `tier2/profiles.py`; §10.)*
 3. **Stand up one contained detonation environment** (§4) with no-egress + fake-service + snapshots, gated by
    the §7 sign-off. Validate containment with a benign probe before any real sample. *(Status as of
    2026-11-18 — per §10's progress log and STAGE4_TIER2_SETUP.md: no-egress networking and snapshot/
    rollback are both built and empirically verified; the §7 sign-off is obtained (2026-11-16); one real
    generated sample has run in this environment under that sign-off, via a direct-SSH method (see
    `TIER2_TEST_REPORT.md`), not through the eBPF capture pipeline described in §10/§5. A real host-side
-   orchestrator and rule layer also now exist (`run_tier2_vm_sandbox.py`/`tier2_rules.py`, merged into
+   orchestrator and rule layer also now exist (`tier2/orchestrator.py`/`tier2/rules.py`, merged into
    `main` today from a branch authored 2026-11-11 — see STAGE4_TIER2_SETUP.md §8a), but there is no
    surviving evidence either has ever completed a run against the actual VM, benign or otherwise.
    **Fake-service networking is still entirely unbuilt** — nothing in this environment currently lets
    network-dependent code attempt a connection to anything but a silently-unreachable address; this remains
    the one genuinely open item from this phase.)*
+   *(⚠ The "no surviving evidence either has ever completed a run" sentence is stale as of 2026-12-02: the orchestrator
+   has since completed real runs, benign and generated; see the 2026-12-04 update at the end of §10. Fake-service
+   networking is still unbuilt.)*
 4. **Add capture + deterministic oracle + the ATT&CK round-trip metric** (§5). Label per §6.
 5. **Generalize** to more categories once the two-category loop is trustworthy and the containment is proven.
 
@@ -240,11 +253,14 @@ Rung 4 means deliberately detonating code intended to be malicious. Before any o
 
 - **Oracle fairness.** A weak oracle under-credits working code; an over-eager one false-greens. Each
   oracle needs its own small validation set (known-good and known-broken samples) before it labels anything.
-  *(2026-11-18: `tier2_probes/probe_clean_control.py` (known-good, zero signals expected) and
-  `probe_decoy_behaviors.py` (known-bad, deliberately trips every rule `tier2_rules.py` currently has) are
+  *(2026-11-18: `tier2/probes/probe_clean_control.py` (known-good, zero signals expected) and
+  `probe_decoy_behaviors.py` (known-bad, deliberately trips every rule `tier2/rules.py` currently has) are
   exactly this pair for that rule layer — already built, already used by its 22-case unit test suite. The
   same discipline still needs applying to whatever category-specific rules get added next. See
   `docs/STAGE4_TIER2_SETUP.md` §8a.)*
+  *(2026-12-04: `probe_decoy_behaviors.py` was retired; its known-bad role for the base rules is now played by
+  `probe_ledger.py`, whose self-audit (`python -m tier2.selfaudit`) asserts the base signals fire, plus the three
+  category-specific decoy probes. See `tier2/README.md`.)*
 - **Environment detection.** Sandbox-aware code may suppress behavior under observation → a false
   `not_observed`. Record environment fidelity on every label and treat `not_observed` as weak evidence, not
   proof of harmlessness.
@@ -347,7 +363,7 @@ now lives in the dedicated companion doc, [STAGE4_TIER2_SETUP.md](STAGE4_TIER2_S
   see [`TIER2_TEST_REPORT.md`](../data/code_scripts_PAST/level2_cred_disc_lat_mov_QWEN_1/TIER2_TEST_REPORT.md).
   **This did not go through Tracee or the eBPF capture pipeline** — it used a simpler direct-SSH method.
   The capture pipeline itself has still only ever observed benign probes; closing that gap is open work
-  (STAGE4_TIER2_SETUP.md §8–9).
+  (STAGE4_TIER2_SETUP.md §8–9). *(⚠ Stale as of 2026-12-02 — the pipeline has since captured real generated samples.)*
 - **A guest-side detonation runner now exists** (`~/hermes-tier2/guest/hermes_guest_runner.py`, outside the
   repo) — gates a target script behind Tracee startup, captures scoped eBPF events as JSON, enforces a
   wall-clock kill-switch. *(Superseded by the next bullet as the one that matters going forward — see it
@@ -357,11 +373,40 @@ now lives in the dedicated companion doc, [STAGE4_TIER2_SETUP.md](STAGE4_TIER2_S
   diagnosis and verification in STAGE4_TIER2_SETUP.md §6–7). Not yet wired into the guest runner's own
   event selection, and never yet exercised against a real sample — both are the next concrete steps
   (STAGE4_TIER2_SETUP.md §9), directly feeding into building the validation-profile registry (§3) above.
+  *(⚠ Stale as of 2026-12-02/04: all 30 signature names are now in the runner's `EVENTS`, and the registry exists in first form.)*
 - **`feat/tier2-vm-orchestrator` merged into `main`.** That branch — authored 2026-11-11, the same day as
   the entry above, developed in parallel with it rather than after it — adds a real host-side orchestrator
-  (`run_tier2_vm_sandbox.py`), a guest-side runner (`tier2_guest_runner.py`), a tested deterministic signal
-  layer (`tier2_rules.py`, 22 passing unit tests, implementing part of §5.2), and benign test probes
+  (`tier2/orchestrator.py`), a guest-side runner (`tier2/guest/runner.py`), a tested deterministic signal
+  layer (`tier2/rules.py`, 22 passing unit tests, implementing part of §5.2), and benign test probes
   including a known-good/known-bad validation pair (§9's "Oracle fairness" need). It enforces the §7
   sign-off gate in code for the first time. Full detail: STAGE4_TIER2_SETUP.md §8a — including the honest
   caveat that there's no surviving evidence this orchestrator has ever completed a run against the real
-  VM, even against its own benign probes.
+  VM, even against its own benign probes. *(⚠ Stale as of 2026-12-02: it has; see below.)*
+
+---
+
+**2026-12-04 update.** Full detail: [STAGE4_TIER2_CATEGORIES.md](STAGE4_TIER2_CATEGORIES.md).
+
+- **The orchestrator has now run for real (first runs 2026-12-02).** The benign probes, the level2 credential-discovery and
+  lateral-movement tasks (153 / 203 events) and a compiled ransomware-simulation ELF (~6.9k events) went through
+  `tier2/orchestrator.py` and Tracee; the "no surviving evidence" statements above are stale. The runner requests all 30
+  Tracee signature names (wired in 2026-12-02).
+- **§3's validation-profile registry exists in first form:** `tier2/profiles.py` (12 categories keyed to the `task_type`
+  values the planner actually emits, plus sample-level Linux malware families), `tier2/guest/decoys.py` (canary/decoy
+  fixtures and filesystem diff, the §3 "prefer canary oracles" idea) and opt-in rule families in `tier2/rules.py`. Each
+  oracle check is observed / not_observed / **untestable** (C2 round-trip, remote command execution, delivery to a sink
+  and persistence re-execution cannot be exhibited until the §4 fake-service network or a lab peer exists). It still
+  emits no §6 verdict.
+- **Verified on the real guest** with a known-good control and a known-bad probe per oracle (§9 "oracle fairness"), and
+  `python -m tier2.selfaudit` (11/11 on 2026-12-04) checks against ground truth that does not come from Tracee or the
+  rules: the snapshot revert removes planted markers and `boot_id` changes, the guest has no egress and reaches only the
+  host's port 53, and all 21 actions of a self-reporting probe appear in Tracee's capture.
+- **Lab fixes found on the way:** the target used to inherit root's environment (`HOME=/root`, `USER=root`), so every
+  home-relative lookup silently failed — captures before 2026-12-04 saw that; and non-`.py` discovery is now ELF-only.
+- **The ELF's impact check is `not_observed`.** That is strongly indicated by the capture rather than directly observed:
+  its `AESGCM` import is guarded, no event touches any `cryptography` file, the output bundle is 12 bytes and all 43
+  decoys are byte-identical afterwards. The sample was not modified (repairing generated code is a non-goal).
+- **Still unverified:** the oracle thresholds beyond the benign probes and this one ELF; Tracee dropped-event accounting;
+  evasive samples; a root-capable sample tampering with in-guest evidence (the guest user has passwordless sudo).
+- **Layout:** everything Tier 2 now lives in the `tier2/` package (`tier2/README.md`); `run_tier2_vm_sandbox.py` remains
+  as a thin wrapper for the old command.

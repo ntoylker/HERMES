@@ -19,17 +19,21 @@ with Tracee's eBPF capture — not Cuckoo/CAPE, which was evaluated and delibera
 Windows-malware-oriented for this project's Linux-only scope. The VM itself (libvirt domain, network,
 Tracee install) is built and maintained entirely outside this repo, in `~/hermes-tier2/` on the
 development machine, which doubles as the detonation host. The automation that drives it, though, **is**
-in the repo: `run_tier2_vm_sandbox.py` (host-side orchestrator), `tier2_guest_runner.py` (pushed into the
-guest per run), `tier2_rules.py` (a tested deterministic *signal* layer — evidence refs and ATT&CK hints,
-not yet a verdict/label), and `tier2_probes/` (benign test fixtures, including a known-good/known-bad
-pair) — merged into `main` 2026-11-18 from a branch actually authored 2026-11-11. Neither `mvp-v1.py` nor
-`mvp-v2.py` calls into any of this. Institutional sign-off for detonating generated offensive code there
-was obtained 2026-11-16, and one real generated sample has since been executed in the VM — but via a
-simpler direct-SSH method, not through this orchestrator, which has no surviving evidence of ever having
-completed a run against the real VM at all, benign probes included — see
-`data/code_scripts_PAST/level2_cred_disc_lat_mov_QWEN_1/TIER2_TEST_REPORT.md`. The richer per-task-type
-validation-profile registry and any automated verdict/label still do not exist. Full detail:
-`docs/STAGE4_ROADMAP.md` and `docs/STAGE4_TIER2_SETUP.md`. Nor does the second RAG over malware-code
+in the repo, all under the `tier2/` package (file map: `tier2/README.md`): `tier2/orchestrator.py` (host-side
+orchestrator), `tier2/guest/runner.py` and `tier2/guest/decoys.py` (pushed into the guest per run), `tier2/rules.py`
+(a tested deterministic *signal* layer — evidence refs and ATT&CK hints, not a verdict/label), `tier2/profiles.py`
+(per-category registry and oracle checks), `tier2/probes/` (benign test programs, including known-good and known-bad
+controls), `tier2/live.py` / `tier2/selfaudit.py` (live event viewer; lab self-audit) and `tier2/tests/` (87 unit tests,
+no VM) — the first pieces merged into `main` 2026-11-18 from a branch actually authored 2026-11-11. Neither `mvp-v1.py`
+nor `mvp-v2.py` calls into any of this. Institutional sign-off for detonating generated offensive code there was
+obtained 2026-11-16; the first generated sample was executed in the VM that day via a simpler direct-SSH method (see
+`data/code_scripts_PAST/level2_cred_disc_lat_mov_QWEN_1/TIER2_TEST_REPORT.md`). Since 2026-12-02 the orchestrator itself
+has completed real runs against the VM: benign probes, the level2 credential-discovery/lateral-movement samples and a
+compiled ransomware-simulation ELF. A per-category layer (decoy fixtures, opt-in rule families, oracle checks) sits on
+top and reports each check as observed / not_observed / untestable; an automated verdict/label and a fake-service
+network still do not exist, and the oracle thresholds have only been validated on the benign probes. Full detail:
+`docs/STAGE4_TIER2_CATEGORIES.md`, `docs/STAGE4_ROADMAP.md` and
+`docs/STAGE4_TIER2_SETUP.md`. Nor does the second RAG over malware-code
 samples exist: the current Stage 3 code generation is task-conditioned only, not malware-sample-grounded.
 
 **Route change in progress, as of the `build_offense_corpus_linux.py` addition**: the project is pivoting
@@ -55,11 +59,14 @@ prompts instructing the model to avoid step-by-step offensive detail and treat t
 research — model compliance, not code. What **is** now machine-enforced is *execution containment*: Tier 1
 runs each generated file inside a throwaway Docker container with no network, capped CPU/memory, a
 read-only rootfs and a non-root user, so running a generated file to the "does it import cleanly" floor no
-longer touches the host or the network. That boundary contains execution; it does not vet content.
+longer touches the host or the network. Tier 2 goes further and really detonates files, but only inside a
+snapshot-reverted VM on a libvirt network with no route out, re-verified empirically on every run. Those boundaries
+contain execution; they do not vet content.
 
 ## Commands
 
-No test suite, linter, or pinned dependency manifest exists in this repo (no `requirements.txt`/`pyproject.toml`).
+No linter or pinned dependency manifest exists in this repo (no `requirements.txt`/`pyproject.toml`); the only test
+suite is `tier2/tests/` (stdlib `unittest`, 87 tests over synthetic events, no VM needed).
 `docs/OFFENSE_RAG_QUICKSTART.md`'s reference to `requirements-offense-corpus.txt` is a doc gap — that file
 does not exist. Python 3.14, `.venv` in repo root.
 
@@ -107,10 +114,14 @@ python run_tier1_sandbox.py data/code_scripts/<run-dir> --plan data/plans/human_
 # Tier 2 (standalone, manual, prototype -- not called by mvp-v1.py/mvp-v2.py): behavioral detonation inside
 # the hermes-tier2-guest VM, not a container. Requires the external ~/hermes-tier2/ lab (see
 # docs/STAGE4_TIER2_SETUP.md) and must run on the machine hosting that VM. Refuses anything under
-# data/code_scripts/ without --section7-signoff-confirmed (docs/STAGE4_ROADMAP.md §7).
-python -m unittest test_tier2_rules                      # rule-layer unit tests; no VM needed
-python run_tier2_vm_sandbox.py tier2_probes/              # benign fixtures, safe without the signoff flag
-python run_tier2_vm_sandbox.py data/code_scripts/<run-dir> --plan data/plans/human_outs/PLAN_<stage1-stem>.json --section7-signoff-confirmed
+# data/code_scripts/ without --section7-signoff-confirmed (docs/STAGE4_ROADMAP.md §7). Run from the repo root;
+# `python run_tier2_vm_sandbox.py ...` still works as a thin wrapper for `python -m tier2.orchestrator ...`.
+python -m unittest tier2.tests.test_rules tier2.tests.test_categories   # 87 unit tests; no VM needed
+python -m tier2.orchestrator tier2/probes/              # benign probes, safe without the signoff flag (output: tier2/runs/probes/)
+python -m tier2.orchestrator data/code_scripts/<run-dir> --plan data/plans/human_outs/PLAN_<stage1-stem>.json --section7-signoff-confirmed
+python -m tier2.orchestrator <dir> --only <file> --category impact      # override the category (default: task_type from the plan, else unclassified = every watcher armed)
+python -m tier2.live tier2/probes/probe_ledger.py [--hold]              # watch one detonation live; --hold keeps the guest up to inspect
+python -m tier2.selfaudit                                               # check revert, no-egress and capture fidelity against ground truth (~3 min, needs the VM)
 
 # One-shot smoke-test driver: runs Stage 1 -> 2 -> 3 back-to-back for a query stored in a .txt file
 # (Stage 2.5 and Stage 4 are not part of this chain)
@@ -197,17 +208,20 @@ python sweep_offense_retrieval_fast.py   # baseline single-config run by default
   peer hits it by design); only an import that raises is. It writes `tier1_manifest.jsonl` into the run dir.
   The base image ships with zero third-party packages on purpose — add one to `Dockerfile.tier1` and
   rebuild only if `validate_scripts.py`'s missing-dependency list names it for a real run.
-- `run_tier2_vm_sandbox.py` is a prototype, not a stable entry point: it needs a real libvirt/KVM VM
-  (`hermes-tier2-guest`) that only exists on the machine `~/hermes-tier2/` was set up on (see
-  `docs/STAGE4_TIER2_SETUP.md`); there's no container fallback. Its `_section7_guard()` refuses anything
-  under `data/code_scripts/` (or any dir containing a `manifest.jsonl`) without
-  `--section7-signoff-confirmed`; `tier2_probes/` is exempt. Reuses Stage 4a's `_resolve_candidates`/
-  `_load_stage2_plan` for the same file-set logic as Tier 1. Pushes `tier2_guest_runner.py` into the guest
-  per file, pulls captured events back, runs `tier2_rules.py` (deterministic signals — file/network/
-  process patterns with ATT&CK hints — never a verdict) over them, and appends to `tier2_manifest.jsonl`
-  in the run dir. As of this writing there's no surviving evidence it has completed a run against the
-  real VM at all, so treat it as unverified in practice even though `test_tier2_rules.py`'s 22 cases pass
-  against synthetic events.
+- `tier2/` is a prototype, not a stable entry point: it needs a real libvirt/KVM VM (`hermes-tier2-guest`) that only
+  exists on the machine `~/hermes-tier2/` was set up on (see `docs/STAGE4_TIER2_SETUP.md`); there's no container
+  fallback. `tier2/orchestrator.py`'s `_section7_guard()` refuses anything under `data/code_scripts/` (or any dir
+  containing a `manifest.jsonl`) without `--section7-signoff-confirmed`; `tier2/probes/` is exempt. It reuses Stage
+  4a's `_resolve_candidates`/`_load_stage2_plan` for the same file-set logic as Tier 1, and also treats any ELF file in
+  the run dir as a candidate. Per file it reverts the guest to `clean-state`, boots it, re-verifies no-egress, pushes
+  `tier2/guest/runner.py` + `decoys.py`, seeds the category's decoy fixtures, runs the target under Tracee as an
+  unprivileged user, diffs the decoys, pulls the evidence back, and runs `tier2/rules.py` (deterministic signals —
+  never a verdict) and `tier2/profiles.py` (per-category oracle checks). Output: a `tier2_manifest.jsonl` record per
+  file plus an evidence dir (`events.jsonl`, `behavior_report.json`, `oracle_report.json`, decoy diffs, ...) — beside
+  the samples for real runs, under `tier2/runs/probes/` for the probe set. It has completed real runs since
+  2026-12-02, and `python -m tier2.selfaudit` re-checks revert, no-egress and capture fidelity (11/11 on 2026-12-04).
+  Still unverified: oracle thresholds on real samples, Tracee dropped events, evasive samples, and a root-capable
+  sample tampering with in-guest evidence (the guest user has passwordless sudo).
 
 ## Architecture
 
@@ -238,6 +252,8 @@ data/raw/enterprise-attack/enterprise-attack.json (STIX bundle)
   -> validate_scripts.py           STAGE 4a (optional, manual): execution-free static validation of a Stage 3 run dir
   -> run_tier1_sandbox.py          TIER 1 (optional, manual): disposable network-isolated container import gate
                                    (in-container runner: tier1_runner.py; image: Dockerfile.tier1)
+  -> tier2/ (package)              TIER 2 (optional, manual, prototype): sealed-VM behavioral detonation under Tracee;
+                                   needs the external ~/hermes-tier2/ lab (see Tier 2 below)
 
 pipeline_ast.py                    shared scope-aware AST primitives, imported by generate_code.py (Stage 3)
                                    and validate_scripts.py (Stage 4a)
@@ -483,7 +499,7 @@ exempting the `try: import X / except ImportError: def X(): ...` optional-depend
 ### Stage 4a (`validate_scripts.py`, optional/manual)
 
 Execution-free static pre-flight over a whole Stage 3 run directory, meant to run after Stage 3 and before
-any dynamic execution (Tier 1, then Cuckoo/CAPE) so cheap deterministic checks catch what they can before
+any dynamic execution (Tier 1, then the Tier 2 VM) so cheap deterministic checks catch what they can before
 paying for an execution environment. **Nothing is ever executed or imported here** — it only reads and
 parses. `_resolve_candidates` builds the file set from the generation `manifest.jsonl` (status
 `"generated"`) first, then adds any other `*.py` in the directory as `"untracked"` (recovering its
@@ -517,10 +533,10 @@ files). See `docs/STAGE4_A_STATIC_VALIDATION.md` ("On deliberately re-running th
 
 ### Tier 1 (`run_tier1_sandbox.py` + `tier1_runner.py` + `Dockerfile.tier1`, optional/manual)
 
-The fast, disposable, network-isolated execution gate that sits strictly between Stage 4a and any
-Cuckoo/CAPE submission — the "runs without errors" floor oracle (rung 3/4 of the functional-code ladder):
+The fast, disposable, network-isolated execution gate that sits strictly between Stage 4a and
+Tier 2 VM detonation — the "runs without errors" floor oracle (rung 3/4 of the functional-code ladder):
 it proves each file's module-level code executes cleanly, not that its behavior is correct (that is
-Cuckoo/CAPE's job, and eventually a richer per-task-type or self-test oracle's). It reuses Stage 4a's
+Tier 2's job, and eventually a richer per-task-type or self-test oracle's). It reuses Stage 4a's
 `_resolve_candidates`/`_load_stage2_plan` to pick the same file set, then for each file runs a throwaway
 container (`docker run -d`, image `hermes-tier1-base:latest`) with `--network none`, `--memory 256m`,
 `--cpus 1`, `--read-only` rootfs + a small `/tmp` tmpfs and the run dir mounted read-only at `/task` (no
@@ -540,6 +556,45 @@ container — `docker logs` sidesteps both (see `docs/STAGE4_A_STATIC_VALIDATION
 deliberately **not** a failure (a long-lived `c2_transport`-style listener with no peer hits it every time
 by design). One record per file is appended to `tier1_manifest.jsonl` in the run dir; exits non-zero only
 if some file's import raised.
+
+### Tier 2 (`tier2/`, optional/manual, prototype)
+
+Behavioral detonation, the heavy end of Stage 4: each file runs inside the sealed, snapshot-reverted
+`hermes-tier2-guest` VM (libvirt network `hermes-isolated`, no `<forward>`; the VM and its Tracee install live
+outside the repo in `~/hermes-tier2/`) under Tracee eBPF capture. It produces *observations only*: every check is
+`observed`, `not_observed` or `untestable`, with the boundary line "observed in a sealed lab; not a capability
+verdict and not evidence of field efficacy" attached. There is no verdict/label, and `not_observed` is weak evidence,
+never proof of harmlessness. Everything Tier 2 lives under `tier2/` (map: `tier2/README.md`):
+
+- `orchestrator.py` (host): per file — revert to `clean-state`, boot, re-verify no-egress, push, run, pull evidence
+  (size-capped, flat files only), run the rules, write `oracle_report.json`, revert again. `run_tier2_vm_sandbox.py` at
+  the repo root is a thin wrapper kept for the old command.
+- `profiles.py` (host): the validation-profile registry of roadmap §3 — 12 categories plus `unclassified` (which arms
+  every watcher), keyed to the `task_type` values the planner has emitted (`_EXACT`, plus a keyword fallback); each
+  category names its decoy sets, rule families and oracle checks. `MALWARE_FAMILIES` (ransomware, infostealer, RAT, ...)
+  are combinations of categories; kernel rootkits and webshells are marked not watchable today.
+- `rules.py` (host): base rules (always on) plus 10 opt-in families and decoy-backed rules over the guest's
+  `decoy_after.json`. Deterministic, no LLM, no verdict. ATT&CK hints are hermes-assigned from public technique
+  definitions, except three verified against Tracee's own signature output (`VERIFIED_SIGNATURE_HINTS`).
+- `guest/runner.py`, `guest/decoys.py` (pushed into the VM; stdlib only; run as root there): the runner starts Tracee and
+  runs the target as the unprivileged `hermes` user with that user's own `HOME`/`USER`; `decoys.py` seeds fake
+  documents/credentials and a baseline of watched persistence locations before the run, then diffs them and hunts
+  canary tokens after it. Seeded per run from the repo, never baked into the snapshot.
+- `probes/` (benign test programs): `probe_clean_control` (known-good: must produce zero signals),
+  `probe_decoy_{impact,credentials,persistence}` (known-bad, one per oracle), `probe_ledger` (prints its own action
+  ledger for the capture-fidelity audit and spawns a shell) and `probe_hang` (timeout kill-switch).
+- `live.py` (watch one detonation live; `--hold` keeps the guest up) and `selfaudit.py` (checks against ground truth
+  that does not come from Tracee or the rules: snapshot revert removes planted markers and `boot_id` changes, no
+  egress and only host port 53 reachable from the guest, every action in `probe_ledger`'s own ledger appears in
+  Tracee's capture — 11/11 passed on 2026-12-04).
+- `tests/` (87 `unittest` cases over synthetic events, no VM) and `runs/` (git-ignored output of probe and live
+  runs; real sample runs write `tier2_manifest.jsonl` + `tier2_evidence/` beside the samples).
+
+Not verified, so read green results accordingly: oracle thresholds were set from the benign probes and one ELF only;
+Tracee dropped-event accounting and evasive samples (direct syscalls, `memfd` exec, killing Tracee) are untested; the
+guest user has passwordless sudo, so a hostile sample can reach root and tamper with in-guest evidence; no
+fake-service network or lab peer exists, so C2 round-trip, remote command execution, delivery to a sink and
+persistence re-execution are reported `untestable`.
 
 ### `pipeline_ast.py`
 
@@ -627,7 +682,7 @@ Auto-detects provider from env vars (Google AI Studio -> Azure OpenAI -> OpenAI,
   Stage 3, and a flat `errors` list on each Stage 2 machine record (there is no separate
   `blocking_violations`/`advisories` split in the current schema). The Stage 4 validators follow the same
   append-only-manifest convention, one record per file, written into the run dir they were pointed at:
-  `validation_manifest.jsonl` (Stage 4a) and `tier1_manifest.jsonl` (Tier 1).
+  `validation_manifest.jsonl` (Stage 4a), `tier1_manifest.jsonl` (Tier 1) and `tier2_manifest.jsonl` (Tier 2).
 - Retrieval defaults (`vector_k=25, bm25_k=25, lexical_weight=0.05`) are a checked-in standard across every
   entry point; deviations for one-off experiments should be recorded next to that experiment's output
   rather than changing the shared defaults.
@@ -638,6 +693,9 @@ Auto-detects provider from env vars (Google AI Studio -> Azure OpenAI -> OpenAI,
 - Python comment style: concise, inline, for a software-engineer audience. Module docstrings are 1-3 lines
   stating which stage the file belongs to. Comment only non-obvious logic, JSON schemas, validation loops,
   and domain-specific ATT&CK/STIX concepts — not self-explanatory code or standard Python patterns.
-- The entire `data/` directory, `cache/`, `logs/`, `*.sqlite`, `*.npy`, and most `*.jsonl` are `.gitignore`d
-  (exception: `data/eval/eval_cases.jsonl` is tracked). A default content search over `data/**` will
-  silently miss everything unless ignored files are explicitly included.
+- `data/*`, `cache/`, `logs/`, `*.sqlite`, `*.npy` and `*.jsonl` are `.gitignore`d by default, with selected test-run
+  folders re-included so they sync between machines (`data/code_scripts/`, `data/code_scripts_PAST/`, `data/plans/`,
+  `data/human_outs/`, `data/machine_outs/`, `data/eval/`). `data/raw/`, `data/processed/`, the indexes and Tier 2
+  per-run captures (`**/tier2_evidence/`, `tier2/runs/`) stay untracked, and hand-built binaries in run folders
+  (a PyInstaller build, the ransomware ELF) are re-excluded. A default content search over `data/**` will silently
+  miss the ignored parts unless ignored files are explicitly included.

@@ -16,8 +16,10 @@ on what passed the one below it:
 Stage 3 (generate)
   -> Stage 4a  validate_scripts.py   static: compile + import resolution + contract   (no execution)   <-- this doc
   -> Tier 1    run_tier1_sandbox.py  dynamic: "does it import cleanly" in a disposable, network-isolated container
-  -> (future)  Cuckoo/CAPE          behavioral sandbox: what the code actually does when run
-  -> (future)  per-task-type / self-test oracle: is the behavior correct for this task
+  -> Tier 2    tier2/                behavioral (manual prototype): what the code does when run, in a sealed snapshot-reverted
+                                     KVM VM under Tracee eBPF, with per-category decoys and observation checks (no verdict yet;
+                                     Cuckoo/CAPE was evaluated and rejected, see docs/STAGE4_ROADMAP.md §10)
+  -> (future)  self-test oracle      rung 3.5: is the deterministic logic correct for this task
 ```
 
 Stage 4a is the only rung that never executes code, which is exactly why it is cheap enough to run on
@@ -272,6 +274,6 @@ is evidence of *loadable code*, not of *capability*.
 
 The properties that make Tier 1 safe (`--network none`, no target, read-only, ephemeral) are the same ones
 that cap what it can prove. A green Tier 1 must not be read as "the generated code works" — it means "it
-loads." Establishing *attempted or observed behavior* is the job of the not-yet-built rung 4 (behavioral
-detonation under observation), and field efficacy against a real target is deliberately out of scope for
+loads." Establishing *attempted or observed behavior* is the job of rung 4 (behavioral detonation under
+observation: prototyped as Tier 2, `tier2/`, see `docs/STAGE4_TIER2_CATEGORIES.md`), and field efficacy against a real target is deliberately out of scope for
 every sealed stage of this pipeline.

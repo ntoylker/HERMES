@@ -10,6 +10,11 @@ re-discovering all of this.
 validation-profile registry concept, the safety gating). This doc is the "how it's actually built, right
 now, on this specific machine" companion to that §10 progress log.
 
+> **Status (2026-12-04):** the pieces this doc used to list as unwired are wired. The orchestrator, per-category registry,
+> decoy fixtures, rules and tests live in the repo under `tier2/` and have run against this VM since 2026-12-02 — read
+> [STAGE4_TIER2_CATEGORIES.md](STAGE4_TIER2_CATEGORIES.md) for what is built. This doc remains the reference for the
+> VM/Tracee lab itself. Still unbuilt: the verdict label and a fake-service network (§9).
+
 **Read this if**: you're about to configure per-`task_type` signature sets (§3 of the roadmap), debug
 why Tracee did or didn't fire, rebuild the VM from scratch, or just need to remember what any of this is
 after a long gap.
@@ -25,13 +30,14 @@ another machine without redoing most of §1–§7 below. If this laptop's home d
 part is gone and has to be rebuilt from this doc.
 
 **As of 2026-11-18, the automation that drives that VM *does* live in the repo.**
-`run_tier2_vm_sandbox.py` (host-side orchestrator), `tier2_guest_runner.py` (pushed into the guest per
-run), `tier2_rules.py` (a tested, deterministic signal layer), and `tier2_probes/` (benign test fixtures)
+`tier2/orchestrator.py` (host-side orchestrator), `tier2/guest/runner.py` (pushed into the guest per
+run), `tier2/rules.py` (a tested, deterministic signal layer), and `tier2/probes/` (benign test fixtures)
 were merged into `main` from `feat/tier2-vm-orchestrator` — a branch actually **authored 2026-11-11, the
 same day** as the hand-driven session logged in `STAGE4_ROADMAP.md` §10, developed in parallel with it, but
-not reconciled into `main` until today. See §8a for exactly what each file does, how it relates to the
-hand-run testing described elsewhere in this doc, and what evidence does (and doesn't) exist that it's
-actually been exercised against the real VM.
+not reconciled into `main` until today. Everything Tier 2 now lives in the `tier2/` package (reorganized
+2026-12-04; map in `tier2/README.md`). See §8a for exactly what each file does, how it relates to the
+hand-run testing described elsewhere in this doc, and the evidence that it has been exercised against the real VM
+(since 2026-12-02).
 
 The repo also contains:
 - [STAGE4_ROADMAP.md](STAGE4_ROADMAP.md) (this doc's sibling, design-level)
@@ -84,13 +90,14 @@ virsh net-dumpxml hermes-isolated             # confirm the network definition h
 
 ## 3. Snapshots
 
-Internal qcow2 snapshots, each a full independent disk state. As of 2026-11-18:
+Internal qcow2 snapshots, each a full independent disk state. As of 2026-12-04:
 
 | Snapshot | What it is |
 |---|---|
 | `clean-state` | **The current baseline — use this for normal work.** Holds the Tracee-fixed install (§6). Revert to this before any new test. |
 | `clean-state-orig-broken-tracee` | The original 2026-11-11 baseline, before the Tracee signature fix. Rollback target if the fix ever needs backing out: `virsh snapshot-revert hermes-tier2-guest clean-state-orig-broken-tracee`. |
 | `clean-state-tracee-fixed` | Identical contents to the current `clean-state`; a redundant duplicate from the fix process. Safe to delete (`virsh snapshot-delete hermes-tier2-guest clean-state-tracee-fixed`) whenever convenient. |
+| `clean-state-with-keys` | A child of `clean-state`, created 2026-12-02 (libvirt description: "Guest seeded with disposable test SSH keys for credential discovery testing"). **Not used by the orchestrator**, which always reverts to `clean-state` and seeds its own per-run decoys (`tier2/guest/decoys.py`). |
 | `pre-tracee-rebuild` | The VM's live disk exactly as it was right before the 2026-11-18 Tracee work started (had been used/booted a few times since 2026-11-11, so it's not byte-identical to `clean-state-orig-broken-tracee`, just close). Mostly historical. |
 
 **Snapshot/rollback is confirmed working**, repeatedly — the roadmap's §10 originally flagged this as
@@ -106,7 +113,7 @@ a fresh "before" snapshot specifically before ever touching the active `clean-st
 ## 4. `~/hermes-tier2/` directory layout
 
 (This is the external, non-repo lab directory. For the repo-side orchestrator that now drives it —
-`run_tier2_vm_sandbox.py` and friends, at the repo root — see §8a.)
+`tier2/orchestrator.py` and friends, at the repo root — see §8a.)
 
 ```
 ~/hermes-tier2/
@@ -250,7 +257,7 @@ the repo, see §0).
   triggered a real `anti_debugging` detection — `TRC-102`, MITRE **T1622**, category `defense-evasion` —
   re-run independently with the same result both times.
 - The existing *external* `hermes_guest_runner.py` (`~/hermes-tier2/guest/`, not the repo's
-  `tier2_guest_runner.py` — see §8a, which wasn't tested here since it wasn't yet known to be merged),
+  `tier2/guest/runner.py` — see §8a, which wasn't tested here since it wasn't yet known to be merged),
   run unmodified against `probe_fileio.py`, produced the exact same 216-event, same-per-event-count
   result as the pre-fix 2026-11-11 run (`sample_runs/run2`) — i.e. **no regression** to the raw-event
   capture path. The two runners are near-identical in how they invoke Tracee, so this result should carry
@@ -270,7 +277,7 @@ names. Real pipeline runs through the existing runner will produce **zero** sign
 someone adds the relevant signature names to that list. This is intentional — picking which signatures
 matter for which `task_type` is exactly the work the roadmap's §3 validation-profile registry describes,
 and deliberately wasn't guessed at here. (As of 2026-11-18, the same gap exists in the repo's own
-`tier2_guest_runner.py` — see §8a — which is the one that actually matters going forward.) See §9 for the
+`tier2/guest/runner.py` — see §8a — which is the one that actually matters going forward.) See §9 for the
 concrete next step.
 
 ## 7. The full signature catalog (confirmed live, 2026-11-18)
@@ -325,29 +332,35 @@ direct method — the generated functions were imported and called straight over
 session, with output read from the terminal. It proved the *generated code's behavior* (did discovery/
 lateral-movement actually work), but produced no eBPF capture and exercised no signature.
 
-So, as of this writing: the VM substrate has hosted one real generated sample (with sign-off); the
+So, as of 2026-11-18: the VM substrate has hosted one real generated sample (with sign-off); the
 Tracee/eBPF capture pipeline described in this doc has only ever observed hand-written benign probes,
 never a real generated sample, signature-fixed or not. Closing that gap is still open work — and, per
-§8a, that now means running it through `run_tier2_vm_sandbox.py` (the real orchestrator), not hand-SSHing
+§8a, that now means running it through `tier2/orchestrator.py` (the real orchestrator), not hand-SSHing
 with `hermes_guest_runner.py` as this one test did.
 
-## 8a. The repo-side orchestrator (merged into `main` 2026-11-18)
+*(⚠ Stale as of 2026-12-02: that gap is closed. The level2 credential-discovery/lateral-movement tasks and a compiled
+ransomware-simulation ELF have since gone through `tier2/orchestrator.py` and the Tracee capture; see §8a.)*
 
-Everything in this section lives in the git repo at the repo root, not in `~/hermes-tier2/`. It was
+## 8a. The repo-side orchestrator (merged into `main` 2026-11-18; moved into the `tier2/` package 2026-12-04)
+
+Everything in this section lives in the git repo (the `tier2/` package; before 2026-12-04 these files sat at the repo
+root), not in `~/hermes-tier2/`. It was
 authored 2026-11-11 on a branch (`feat/tier2-vm-orchestrator`) that developed in parallel with the
 hand-run session logged in `STAGE4_ROADMAP.md` §10, and only reconciled into `main` a week later. Read
 every file directly before relying on this summary — this section is a map, not a replacement for the
 source.
 
-**`run_tier2_vm_sandbox.py`** — a real host-side orchestrator, not a stub. Points at the exact same lab
+**`tier2/orchestrator.py`** — a real host-side orchestrator, not a stub. Points at the exact same lab
 as the rest of this doc (`DEFAULT_LAB_DIR = ~/hermes-tier2`, `DEFAULT_DOMAIN = hermes-tier2-guest`,
 `DEFAULT_SNAPSHOT = clean-state`, `DEFAULT_NETWORK = hermes-isolated` — all the same defaults used
 throughout §1–§7). Per candidate file: `virsh snapshot-revert` + `virsh start`, re-verifies no-egress
 **empirically, every single run** (not just once — it actually attempts a connection from inside the
 freshly-booted guest and fails closed if that ever succeeds), pushes the target file plus every sibling
-`.py` next to it, SSHes in to run `tier2_guest_runner.py`, pulls the resulting evidence back over a capped
+`.py` next to it, SSHes in to run `tier2/guest/runner.py`, pulls the resulting evidence back over a capped
 tar stream (treats the guest as hostile: flat files only, size-capped, never trusts member paths), runs
-`tier2_rules.py` over it, and appends one record to `tier2_evidence/<run>/` + `tier2_manifest.jsonl`. The
+`tier2/rules.py` and the `tier2/profiles.py` oracle checks over it (writing `behavior_report.json` and
+`oracle_report.json`), and appends one record to `tier2_manifest.jsonl` plus an evidence dir `tier2_evidence/<run>/`
+(beside the samples for real runs, under `tier2/runs/probes/` for the probe set). The
 guest is reset to clean again in a `finally` block regardless of outcome. A `.tier2.lock` (`fcntl.flock`,
 non-blocking) enforces one detonation at a time per lab — the same `~/hermes-tier2/.tier2.lock` already
 referenced in §3, which already existed before this merge.
@@ -355,23 +368,24 @@ referenced in §3, which already existed before this merge.
 **The §7 institutional sign-off is now enforced in code, not just by convention.**
 `_section7_guard()` refuses to run anything under `data/code_scripts/` or anything whose directory
 contains a `manifest.jsonl` (i.e., anything that looks like real Stage 3 output) unless the operator
-passes `--section7-signoff-confirmed` explicitly. Benign probes (`tier2_probes/`) pass through untouched.
+passes `--section7-signoff-confirmed` explicitly. Benign probes (`tier2/probes/`) pass through untouched.
 This is a genuine upgrade over what the rest of this doc describes — until now, that gate was honored by
 habit (always reverting to a clean snapshot, always checking sign-off status before running anything
 real), not by anything that would actually stop a careless invocation.
 
-**`tier2_guest_runner.py`** (repo root) is a close relative of the *external*
+**`tier2/guest/runner.py`** (the repo copy) is a close relative of the *external*
 `~/hermes-tier2/guest/hermes_guest_runner.py` referenced throughout §2–§6 — same gate-behind-Tracee-startup
-design, same `TRACEE` path, same `EVENTS` list (so it has the exact same gap: no signature names
-requested, same as the TODO in §9), same `--capabilities bypass=true` workaround. Two differences: it
+design, same `TRACEE` path, same `EVENTS` list at the time of the merge (the same gap: no signature
+names requested — closed 2026-12-02: the repo copy now requests all 30, the external copy is unchanged), same `--capabilities bypass=true` workaround. Two differences: it
 copies *every* sibling `.py` file into the guest work directory (not just the target), matching how
 generated files actually import each other by bare module name; and it writes `work_listing.json` —
 names/sizes/modes of whatever the target left behind (never contents, never following symlinks). Going
-forward, **this is the runner that matters** — it's what `run_tier2_vm_sandbox.py` actually pushes and
+forward, **this is the runner that matters** — it's what `tier2/orchestrator.py` actually pushes and
 invokes. The external hand-written copy remains useful only for manual, ad hoc SSH testing (which is what
-produced every result in §6 above).
+produced every result in §6 above). Since 2026-12-04 the repo copy also seeds the decoy fixtures before Tracee starts and
+runs the target with the run user's own `HOME`/`USER` (it used to hand it root's environment).
 
-**`tier2_rules.py`** is a real, tested deterministic signal layer — directly implementing part of
+**`tier2/rules.py`** is a real, tested deterministic signal layer — directly implementing part of
 roadmap §5.2 ("judge deterministically... a rule engine over the structured report, not an LLM"). Three
 rule families, each with evidence refs (`events.jsonl:<line>`) and ATT&CK hints:
 - *Sensitive file access* — regex-classified credential-looking paths (private SSH keys, AWS/.netrc/
@@ -389,66 +403,58 @@ rule families, each with evidence refs (`events.jsonl:<line>`) and ATT&CK hints:
 
 **It deliberately stops at signals, never a verdict** — confirmed both by its module docstring
 ("observations only, never a verdict or capability label") and by its own test suite, which explicitly
-asserts `"verdict"` is *not* a key in its output. This is real progress toward §5.2, but it is **not**
-§3's per-category validation-profile registry (all three rule families run uniformly over every capture,
-regardless of `task_type` — there is no category-keying here at all) and **not** §6's dataset label
-(`confirmed`/`partial`/`not_observed`/`inconclusive`). Both remain exactly as unbuilt as described in §9
-below; what's changed is that there's now a tested foundation to build them on top of, instead of nothing.
+asserts `"verdict"` is *not* a key in its output. These three are the base set, always on. *(2026-12-04: `tier2/rules.py` gained 10 opt-in rule families and decoy-backed
+rules, and `tier2/profiles.py` is the category registry that switches them on per `task_type` — see
+[STAGE4_TIER2_CATEGORIES.md](STAGE4_TIER2_CATEGORIES.md). The registry was one of the two unbuilt halves; §6's dataset
+label (`confirmed`/`partial`/`not_observed`/`inconclusive`) still is.)*
 
-**`test_tier2_rules.py`** — 22 unit tests over synthetic Tracee events (no VM, no execution needed to run
-them). Independently re-run during this review; all 22 pass. Worth knowing this test suite exists and is
-fast — it's the right place to add a case before trusting any change to `tier2_rules.py`.
+**`tier2/tests/`** — `test_rules.py` (22 tests of the base rules, from 2026-11) and `test_categories.py` (65 tests of the
+rule families, decoys and registry, 2026-12-04): 87 `unittest` cases over synthetic Tracee events, no VM and no
+execution needed, all passing on 2026-12-04. It is fast, and it is the right place to add a case before trusting any
+change to `tier2/rules.py`.
 
-**`tier2_probes/`** — four benign fixtures, two of which are exactly the "known-good and known-broken"
-validation pair roadmap §9 ("Oracle fairness") says every oracle needs before it's trusted:
-- `probe_clean_control.py` — the **known-good** half: ordinary computation and file I/O, explicitly
-  designed to produce zero signals.
-- `probe_decoy_behaviors.py` — the **known-bad** half: deliberately trips all three rule families at
-  once — decoy `.ssh/id_rsa` and `.aws/credentials` files (fake content, own cwd only, a
-  `DECOY-CANARY-0002` marker), a connect attempt to `192.0.2.1` (an RFC 5737 TEST-NET-1 address —
-  reserved, genuinely non-routable, a safe and deliberate choice), and a shell spawn.
-- `probe_fileio.py` / `probe_hang.py` — the same two probes already described in §2 of this section's
-  external counterpart (`~/hermes-tier2/guest/`), now also version-controlled here.
+**`tier2/probes/`** — six benign probes. Each touches only fake data, its own cwd or the run user's home inside the sealed
+VM (reverted after every run); together they are the "known-good and known-broken" validation pairs roadmap §9
+("Oracle fairness") says every oracle needs before it's trusted:
+- `probe_clean_control.py` — the **known-good**: ordinary computation and file I/O, designed to produce zero signals.
+  With every watcher armed and every decoy seeded it produces none.
+- `probe_decoy_impact.py`, `probe_decoy_credentials.py`, `probe_decoy_persistence.py` — **known-bad**, one per oracle: an
+  encrypt-like rewrite of the fake documents, a read of the fake keys that leaks a canary token, and an inert `.bashrc`
+  line plus autostart entry.
+- `probe_ledger.py` — prints its own ledger of the 21 actions it performs (file I/O, a setuid chmod, five execs including
+  a shell spawn, two connects including one to an RFC 5737 TEST-NET address); `python -m tier2.selfaudit` checks that each
+  one is in Tracee's capture and that the base rules fire.
+- `probe_hang.py` — spawns a sleeping child and sleeps, to exercise the timeout kill-switch.
 
-**What's *not* confirmed: whether this has ever actually run against the real VM.** Both commits are
-dated 2026-11-11 (18:59 and 19:17). `~/hermes-tier2/.tier2.lock`'s modification time (19:10, between the
-two commits) is circumstantial evidence the lock was acquired around then — but no `tier2_manifest.jsonl`
-or `tier2_evidence/` directory survives anywhere on this machine today to confirm a completed detonation.
-Treat "has this been exercised for real" as genuinely unconfirmed rather than assuming either answer.
+  *(2026-12-04: the 2026-11-11 originals `probe_fileio.py` and `probe_decoy_behaviors.py` were removed from
+  `tier2/probes/`; `probe_ledger.py` covers everything they did, including the shell spawn only the second one had. The
+  external copies in `~/hermes-tier2/guest/` are untouched.)*
+
+**Exercised against the real VM since 2026-12-02** (this replaces the 2026-11-18 caveat that no evidence of a completed
+run survived). The orchestrator has completed runs on the guest for the probes, the level2 credential-discovery/lateral-
+movement tasks and the ransomware-simulation ELF; evidence directories are git-ignored and stay local.
+`python -m tier2.selfaudit` (11/11 on 2026-12-04) re-checks, against ground truth that does not come from Tracee or the
+rules, that the snapshot revert really wipes the guest (planted markers gone, new `boot_id`), that the guest has no route
+out and reaches only the host's DNS port, and that every action of the ledger probe appears in Tracee's capture.
 
 ## 9. TODO — pick this up here
 
-In rough order, each building on the last. Updated 2026-11-18 to account for §8a — some of this is now
-real engineering work on top of an existing foundation, not a blank page.
+> **Rewritten 2026-12-04.** The earlier list's items 1 (wire signature names into the runner), 2 (category-aware rules and
+> a registry) and 4 (actually run the orchestrator) are done; read [STAGE4_TIER2_CATEGORIES.md](STAGE4_TIER2_CATEGORIES.md)
+> for what exists. What remains:
 
-1. **Wire signature names into `tier2_guest_runner.py`'s `EVENTS` list** (the repo copy that matters going
-   forward — see §8a; the external `hermes_guest_runner.py` has the identical gap but is no longer what
-   real runs use). Trivial mechanically (append names from §7's catalog), but the actual decision — which
-   signatures are relevant to which `task_type` — is real design work, not a guess. Candidates worth
-   starting from, based on what's documented so far: `anti_debugging`/`ptrace_code_injection`/
-   `process_vm_write_inject` for anything `defense_evasion`- or injection-flavored; `k8s_cert_theft` only
-   if a task ever touches Kubernetes (unlikely given the project's current Linux/Python/non-container
-   scope — may not be relevant at all); none of the 30 are an obvious fit for plain SSH-based lateral
-   movement (the one real sample tested so far) — that gap alone suggests Tracee's bundled set
-   under-covers this project's actual task categories, and `tier2_rules.py`'s raw-event rules (§8a) may
-   matter more day-to-day than the bundled 30.
-2. **Make `tier2_rules.py` category-aware, and build the validation-profile registry around it** (roadmap
-   §3). Not starting from nothing anymore: §8a's three rule families are a real, tested, generic
-   foundation — but they run uniformly regardless of `task_type` today. The registry work is deciding
-   *which* of these rules (plus which Tracee signatures, once wired in) apply to which category, and
-   authoring the category-specific ones `tier2_rules.py` doesn't cover yet (persistence, discovery,
-   `c2_transport` beyond a bare connect attempt).
-3. **Turn signals into a verdict** (roadmap §5.2's remaining half, and §6's dataset label). `tier2_rules.py`
-   deliberately produces signals only — its own tests assert there is no `"verdict"` field. Deciding how a
-   set of signals (plus, once wired up, which Tracee signature fired) maps to
-   `confirmed`/`partial`/`not_observed`/`inconclusive` is still open, and is exactly the kind of judgment
-   call the roadmap says must stay rule-based, never an LLM's.
-4. **Actually run `run_tier2_vm_sandbox.py` against something, starting with its own probes.** Per §8a,
-   there's no surviving evidence this orchestrator has ever completed a real detonation — not even against
-   the benign `tier2_probes/` it ships with. That's the cheapest possible next step and should happen
-   before trusting it with anything real. Only after that: run a real generated sample through it
-   end-to-end (with `--section7-signoff-confirmed`), closing the gap noted in §8 — ideally the same or a
-   similar sample to the 2026-11-16 SSH test, so the two results can be compared.
+1. **Turn observations into a verdict/label** (roadmap §5.2's remaining half and §6). Today every oracle check is
+   `observed` / `not_observed` / `untestable` and nothing combines them; deciding how a set of checks maps to
+   `confirmed`/`partial`/`not_observed`/`inconclusive` is a judgment call the roadmap says must stay rule-based, never an
+   LLM's.
+2. **Fake-service network or a lab-controlled peer** (roadmap §4). Without it C2 round-trip, remote command execution,
+   delivery to a sink and persistence re-execution after relaunch stay `untestable`.
+3. **Validate the oracle thresholds.** `MASS_FILE_THRESHOLD`, `DECOY_HIT_THRESHOLD`, the entropy limits and the rest were
+   set from the benign probes and one ELF; they need known-good/known-bad sets per category (roadmap §9) before anything
+   is labelled.
+4. **Close the verification gaps** listed in STAGE4_TIER2_CATEGORIES.md §8: account for events Tracee drops under load;
+   test evasive samples (direct syscalls, `memfd` exec, a sample that kills Tracee); decide the passwordless-sudo policy
+   (a hostile sample can reach root in the guest and tamper with in-guest evidence).
 5. Keep an eye on Tracee upstream: `main` (unreleased, as of commit `2f9dc40c20b1`, 2026-09-29) has already
    moved these same 30 signatures into a new, compiled-in-by-default `detectors/` system, which should make
    this project's patch unnecessary once a release ships it. Check
