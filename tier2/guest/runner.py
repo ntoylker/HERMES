@@ -36,6 +36,10 @@ def main():
     ap.add_argument("--timeout", type=int, default=30, help="hard wall-clock cap for the target (s)")
     ap.add_argument("--user", default="hermes", help="unprivileged user the target runs as")
     ap.add_argument("--ready-timeout", type=int, default=60)
+    ap.add_argument("--env", action="append", default=[], help="environment variables to pass (KEY=VALUE)")
+    ap.add_argument("--decoy-sets", default=None,
+                    help="comma list of decoy sets to seed before the run ('none' = baseline watched locations only); "
+                         "omit to disable decoys entirely. See decoys.py")
     a = ap.parse_args()
     if os.geteuid() != 0:
         sys.exit("must run as root (Tracee needs it)")
@@ -51,22 +55,48 @@ def main():
     os.chown(work, pw.pw_uid, pw.pw_gid)
     # Generated files import their siblings by bare module name, so copy every .py next to the target
     # (importable, never executed on their own) -- mirrors Tier 1 mounting the whole run dir.
+    # The target itself is always copied too, even when it's a non-.py compiled binary.
     src_dir = os.path.dirname(os.path.abspath(a.target))
+    tgt_name = os.path.basename(a.target)
     for name in os.listdir(src_dir):
-        if name.endswith(".py"):
+        if name.endswith(".py") or name == tgt_name:
             shutil.copy(os.path.join(src_dir, name), os.path.join(work, name))
             os.chown(os.path.join(work, name), pw.pw_uid, pw.pw_gid)
-    tgt = os.path.join(work, os.path.basename(a.target))
+    tgt = os.path.join(work, tgt_name)
     os.chmod(out, 0o755)
 
     sentinel = {"target": os.path.basename(a.target), "status": "runner_error", "started": time.time()}
     tracee = tproc = None
+    decoys = None
     try:
+        if a.decoy_sets is not None:
+            # Seeded before Tracee starts and outside the target's process tree, so none of it is captured as
+            # target behavior. decoys.py is pushed beside this file.
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import decoys
+            sets = [x for x in a.decoy_sets.split(",") if x and x != "none"]
+            m = decoys.seed(sets, a.user, out, work_dir=work)
+            sentinel.update(decoy_sets=sets, decoys_seeded=len(m["files"]))
         # Held at a gate: the shell blocks on stdin until Tracee is ready, then exec()s the target
         # (same PID, so --scope tree=<pid> covers the target and every descendant).
+        env_exports = ""
+        for env_pair in a.env:
+            if "=" in env_pair:
+                env_exports += f"export {env_pair}; "
+        if tgt.endswith(".py"):
+            exec_cmd = 'exec python3 "$1"'
+        else:
+            os.chmod(tgt, 0o755)  # compiled target: must be executable to exec() directly
+            exec_cmd = 'exec "$1"'
+        # The runner is root (via sudo), so the inherited environment says HOME=/root, USER=root. Handing that to a
+        # target that runs as `a.user` makes every `~`/Path.home()/getpass.getuser() lookup point at root's
+        # (unreadable) home and report the wrong identity -- home-relative techniques would silently fail with
+        # PermissionError. Give it the run user's own environment instead.
+        tenv = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": pw.pw_dir, "USER": a.user,
+                "LOGNAME": a.user, "SHELL": pw.pw_shell, "LANG": os.environ.get("LANG", "C.UTF-8")}
         tproc = subprocess.Popen(
-            ["sh", "-c", 'read g && [ "$g" = go ] || exit 99; exec python3 "$1"', "sh", tgt],
-            stdin=subprocess.PIPE, cwd=work, user=a.user, start_new_session=True,
+            ["sh", "-c", f'read g && [ "$g" = go ] || exit 99; {env_exports}{exec_cmd}', "sh", tgt],
+            stdin=subprocess.PIPE, cwd=work, user=a.user, env=tenv, start_new_session=True,
             stdout=open(os.path.join(out, "target.stdout"), "wb"),
             stderr=open(os.path.join(out, "target.stderr"), "wb"))
         ev_path = os.path.join(out, "events.jsonl")
@@ -103,6 +133,11 @@ def main():
         sentinel.update(status="timeout" if timed_out else "completed", exit_code=rc,
                         timed_out=timed_out, target_runtime_s=round(time.time() - t0, 2))
         time.sleep(2)  # let Tracee drain its buffers
+        if decoys is not None:  # filesystem diff + canary hunt; a failure here must not void the capture
+            try:
+                decoys.scan(out, work)
+            except Exception as e:
+                sentinel["decoy_error"] = str(e)
     except Exception as e:
         sentinel.update(status="runner_error", error=str(e))
     finally:

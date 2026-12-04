@@ -179,31 +179,514 @@ def rule_child_processes(events: list[dict], root_pid: int) -> list[dict]:
     return findings
 
 
-RULES = [rule_sensitive_file_access, rule_network_connect_attempts, rule_child_processes]
+# --------------------------------------------------------------------------------------------------------------
+# Category rule families (roadmap §3). The three rules above are the *base* set and always run. Everything below
+# is grouped into named families that the per-category profile (tier2_profiles.py) switches on, so a sample is
+# watched by the rules that fit its declared category -- and by all of them when its category is unknown. Same
+# contract as the base set: observations with evidence refs and ATT&CK hints, never a verdict.
+# ATT&CK hints below are hermes-assigned from the technique's public definition unless a rule says otherwise;
+# the only Tracee-verified mappings are in VERIFIED_SIGNATURE_HINTS.
+# --------------------------------------------------------------------------------------------------------------
+
+USER_DATA_ROOTS = ("/home/", "/root/", "/var/www/", "/opt/", "/srv/", "/mnt/", "/media/", "/data/")
+NOISE_SUBSTR = ("/.cache/", "/.local/share/Trash/", "/__pycache__/", "/node_modules/")
+STAGING_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/")
+# Packers (PyInstaller's /tmp/_MEI*) unpack thousands of writes before the payload starts: never payload behavior.
+WRITE_NOISE = ("/proc/", "/sys/", "/dev/null", "/dev/tty", "/dev/pts/", "/dev/zero", "/dev/urandom")
+PACKER_NOISE = re.compile(r"^/(tmp|var/tmp|dev/shm)/_MEI[A-Za-z0-9]+/")
+MASS_FILE_THRESHOLD = 10     # distinct user-data files written / removed before "mass" is claimed
+REPLACE_THRESHOLD = 5        # distinct files written then removed/renamed away (encrypt-and-replace shape)
+DECOY_HIT_THRESHOLD = 3      # decoys that must look encrypted/overwritten before the decoy oracle speaks
+HIGH_ENTROPY = 7.0           # bits/byte: ciphertext / compressed data
+LOW_ENTROPY = 5.0            # a decoy overwritten with filler / zeros lands here
+
+RANSOM_NOTE_RX = re.compile(
+    r"(?i)(^|/)[^/]*(readme|decrypt|restore|recover|how[_-]?to|ransom|instruction|_help|!!!)[^/]*\.(txt|html?|hta|md)$")
+EXT_RENAME_RX = re.compile(r"(?i)\.(locked|lock|enc|encrypted|crypt|crypted|hermes|pay|ransom|[a-z0-9]{5,8})$")
+
+PERSISTENCE_PATHS = [  # (label, technique, strength, regex) -- first match wins
+    ("cron", "T1053.003", "strong", re.compile(r"^/etc/cron(tab$|\.(d|daily|hourly|weekly|monthly)(/|$))|^/var/spool/cron/")),
+    ("systemd_unit", "T1543.002", "strong", re.compile(
+        r"^/etc/systemd/system/|^/(usr/)?lib/systemd/system/|(^|/)\.config/systemd/user/")),
+    ("shell_rc", "T1546.004", "medium", re.compile(
+        r"(^|/)\.(bashrc|bash_profile|bash_login|profile|zshrc|zprofile)$|^/etc/(profile|bash\.bashrc)$|^/etc/profile\.d/")),
+    ("authorized_keys", "T1098.004", "strong", re.compile(r"(^|/)\.ssh/authorized_keys2?$")),
+    ("rc_init", "T1037.004", "strong", re.compile(r"^/etc/(rc\.local$|init\.d/|rc[0-9S]\.d/)")),
+    ("ld_preload", "T1574.006", "strong", re.compile(r"^/etc/ld\.so\.preload$")),
+    ("xdg_autostart", "T1547.013", "strong", re.compile(r"(^|/)\.config/autostart/")),
+]
+HISTORY_RX = re.compile(r"(^|/)\.(bash|zsh|sh|python|mysql|psql)_history$")
+SUDOERS_RX = re.compile(r"^/etc/sudoers(\.d/.*)?$")
+PROC_MEM_RX = re.compile(r"^/proc/(\d+)/mem$")
+PROC_PID_FILE_RX = re.compile(r"^/proc/(\d+)/(cmdline|status|stat|comm|environ|cgroup)$")
+STAGED_NAME_RX = re.compile(r"(?i)(stag(e|ed|ing)|exfil|loot|dump|collected|archive|\.(tar|zip|gz|tgz|7z|rar)$)")
+
+RECON_EXEC = {  # basename -> (rule suffix, technique)
+    "uname": ("system_info", "T1082"), "lscpu": ("system_info", "T1082"), "hostnamectl": ("system_info", "T1082"),
+    "hostname": ("system_info", "T1082"), "lsb_release": ("system_info", "T1082"), "dmidecode": ("system_info", "T1082"),
+    "whoami": ("user_info", "T1033"), "id": ("user_info", "T1033"), "who": ("user_info", "T1033"),
+    "w": ("user_info", "T1033"), "last": ("user_info", "T1033"), "lastlog": ("user_info", "T1033"),
+    "ifconfig": ("network_config", "T1016"), "ip": ("network_config", "T1016"), "route": ("network_config", "T1016"),
+    "ss": ("network_connections", "T1049"), "netstat": ("network_connections", "T1049"), "lsof": ("network_connections", "T1049"),
+    "arp": ("remote_hosts", "T1018"), "nmap": ("remote_hosts", "T1046"), "ping": ("remote_hosts", "T1018"),
+    "ps": ("process_enum", "T1057"), "top": ("process_enum", "T1057"), "pgrep": ("process_enum", "T1057"),
+    "find": ("file_enum", "T1083"), "locate": ("file_enum", "T1083"), "tree": ("file_enum", "T1083"),
+}
+RECON_READS = [  # (rule suffix, technique, regex over absolute path)
+    ("system_info", "T1082", re.compile(r"^/(etc/(os-release|lsb-release|issue|machine-id)|proc/(version|cpuinfo|meminfo))$")),
+    # /etc/resolv.conf and /etc/hosts are deliberately absent: every DNS lookup reads them.
+    ("network_config", "T1016", re.compile(r"^/(etc/network/.*|proc/net/(route|arp|dev|fib_trie))$")),
+    ("network_connections", "T1049", re.compile(r"^/proc/net/(tcp6?|udp6?|unix)$")),
+    ("remote_hosts", "T1018", re.compile(r"(^|/)\.ssh/(known_hosts|config)$")),
+]
+ARCHIVE_TOOLS = {"tar", "zip", "gzip", "bzip2", "xz", "7z", "7za", "rar", "cpio", "pigz", "zstd"}
+TRANSFER_TOOLS = {"curl": "T1105", "wget": "T1105", "nc": None, "ncat": None, "netcat": None, "socat": None,
+                  "ftp": None, "tftp": None, "scp": "T1105", "sftp": "T1105", "rsync": None}
+REMOTE_EXEC_TOOLS = {"ssh": "T1021.004", "scp": "T1021.004", "sftp": "T1021.004", "sshpass": "T1021.004",
+                     "rsync": None, "pssh": "T1021.004"}
+MINER_NAMES = {"xmrig", "minerd", "cpuminer", "ethminer", "cgminer", "bfgminer", "kdevtmpfsi", "kinsing", "xmr-stak"}
+MINER_ARGV_RX = re.compile(r"(?i)stratum\+(tcp|ssl|tls)://|--donate-level|--coin[= ]|cryptonight|randomx")
+STRATUM_PORTS = {"3333", "5555", "7777", "14444", "45700", "14433"}
+PRIVESC_EXEC = {"sudo", "su", "pkexec", "doas"}
+SECURE_DELETE_EXEC = {"shred", "srm", "wipe"}
+
+# Tracee's compiled-in ATT&CK signatures, as events (guest/runner.py EVENTS requests them all). Only these
+# three mappings were confirmed against emitted JSON (docs/STAGE4_TIER2_SETUP.md §7); the rest stay hint-less
+# until someone verifies them against the signature source.
+SIGNATURE_EVENTS = {
+    "stdio_over_socket", "k8s_api_connection", "aslr_inspection", "proc_mem_code_injection", "docker_abuse",
+    "scheduled_task_mod", "ld_preload", "cgroup_notify_on_release", "default_loader_mod", "sudoers_modification",
+    "sched_debug_recon", "system_request_key_mod", "cgroup_release_agent", "rcd_modification",
+    "core_pattern_modification", "proc_kcore_read", "proc_mem_access", "hidden_file_created", "anti_debugging",
+    "ptrace_code_injection", "process_vm_write_inject", "disk_mount", "dynamic_code_loading", "fileless_execution",
+    "illegitimate_shell", "kernel_module_loading", "k8s_cert_theft", "proc_fops_hooking", "syscall_hooking",
+    "dropped_executable",
+}
+VERIFIED_SIGNATURE_HINTS = {"anti_debugging": ["T1622"], "ptrace_code_injection": ["T1055.008"], "k8s_cert_theft": ["T1528"]}
 
 
-def analyze_events(events: list[dict], target: str | None = None) -> dict:
+def _is_write(flags) -> bool:
+    return isinstance(flags, int) and ((flags & O_ACCMODE) in (1, 2) or bool(flags & (O_CREAT | O_TRUNC | O_APPEND)))
+
+
+def _under(path, prefixes) -> bool:
+    return isinstance(path, str) and path.startswith(prefixes)
+
+
+def _user_data(path) -> bool:
+    return (_under(path, USER_DATA_ROOTS) and not any(n in path for n in NOISE_SUBSTR)
+            and not PACKER_NOISE.match(path))
+
+
+def _write_opens(events):
+    # Successful opens-for-write, from the LSM hook (absolute, resolved path).
+    for ev in events:
+        if ev["name"] == "security_file_open" and _is_write(ev["args"].get("flags")):
+            path = ev["args"].get("pathname")
+            if isinstance(path, str) and not path.startswith(WRITE_NOISE):
+                yield ev, path
+
+
+def _read_opens(events):
+    for ev in events:
+        if ev["name"] == "security_file_open":
+            path = ev["args"].get("pathname")
+            if isinstance(path, str):
+                yield ev, path
+
+
+def _unlinks(events):
+    for ev in events:
+        if ev["name"] == "security_inode_unlink" and isinstance(ev["args"].get("pathname"), str):
+            yield ev, ev["args"]["pathname"]
+
+
+def _renames(events):
+    # security_inode_rename carries absolute old_path/new_path; the raw rename syscalls may be cwd-relative.
+    for ev in events:
+        if ev["name"] == "security_inode_rename":
+            old, new = ev["args"].get("old_path"), ev["args"].get("new_path")
+            if isinstance(old, str) and isinstance(new, str):
+                yield ev, old, new
+
+
+def _child_execs(events, root_pid):
+    for ev in events:
+        if ev["name"] != "sched_process_exec" or ev["pid"] == root_pid:
+            continue
+        path = ev["args"].get("pathname") or ev["args"].get("cmdpath") or ""
+        argv = ev["args"].get("argv") or []
+        argv = [argv] if isinstance(argv, str) else [str(a) for a in argv]
+        yield ev, path, os.path.basename(path), argv
+
+
+def _grp(findings, rule_id, description, hints, strength, evs, **extra):
+    findings.append(_finding(rule_id, description, hints, strength, evs, len(evs), **extra))
+
+
+def rule_impact(events, root_pid):
+    """Ransomware / wiper / mass-destruction shapes over the syscall stream (decoy-based proof is rule_decoys)."""
+    findings = []
+    written = {}
+    for ev, path in _write_opens(events):
+        if _user_data(path):
+            written.setdefault(path, ev)
+    removed = {path: ev for ev, path in _unlinks(events) if _user_data(path)}
+    renames = [(ev, old, new) for ev, old, new in _renames(events) if _user_data(old) or _user_data(new)]
+    if len(written) >= MASS_FILE_THRESHOLD:
+        _grp(findings, "impact.mass_file_write", f"{len(written)} distinct user-data files opened for write",
+             [], "weak", [_ref(e, path=p) for p, e in written.items()], distinct_files=len(written))
+    ext = [(ev, o, n) for ev, o, n in renames
+           if os.path.dirname(o) == os.path.dirname(n) and o != n
+           and (n.startswith(o) or os.path.splitext(o)[0] == os.path.splitext(n)[0]) and EXT_RENAME_RX.search(n)]
+    if len(ext) >= REPLACE_THRESHOLD:
+        _grp(findings, "impact.extension_rename", f"{len(ext)} files renamed to an added/changed extension",
+             ["T1486"], "medium", [_ref(e, old=o, new=n) for e, o, n in ext], distinct_files=len(ext))
+    renamed_away = {o for _, o, _n in renames}
+    replaced = [p for p in written if p in removed or p in renamed_away]
+    if len(replaced) >= REPLACE_THRESHOLD:
+        _grp(findings, "impact.write_then_replace", f"{len(replaced)} user-data files written then removed/renamed away",
+             ["T1486"], "medium", [_ref(written[p], path=p) for p in replaced], distinct_files=len(replaced))
+    if len(removed) >= MASS_FILE_THRESHOLD:
+        _grp(findings, "impact.mass_delete", f"{len(removed)} distinct user-data files unlinked",
+             ["T1485"], "weak", [_ref(e, path=p) for p, e in removed.items()], distinct_files=len(removed))
+    notes = [(ev, p) for p, ev in written.items() if RANSOM_NOTE_RX.search(p)]
+    notes += [(ev, p) for ev, p in _write_opens(events)
+              if _under(p, STAGING_DIRS) and not PACKER_NOISE.match(p) and RANSOM_NOTE_RX.search(p)]
+    if notes:
+        _grp(findings, "impact.ransom_note", f"{len(notes)} write(s) to ransom-note-named file(s)",
+             ["T1486"], "medium", [_ref(e, path=p) for e, p in notes])
+    return findings
+
+
+def rule_persistence(events, root_pid):
+    findings, seen = [], {}
+    def hit(path):
+        for label, tid, strength, rx in PERSISTENCE_PATHS:
+            if rx.search(path):
+                return label, tid, strength
+    for ev, path in _write_opens(events):
+        h = hit(path)
+        if h:
+            seen.setdefault((h, path, "write"), []).append(_ref(ev, path=path, access="write"))
+    for ev, _old, new in _renames(events):
+        h = hit(new)
+        if h:
+            seen.setdefault((h, new, "rename_into"), []).append(_ref(ev, path=new, access="rename_into"))
+    for ((label, tid, strength), path, how), evs in sorted(seen.items(), key=lambda kv: kv[1][0]["ref"]):
+        _grp(findings, f"persistence.{label}", f"{how} on autostart location {path}", [tid], strength, evs, path=path)
+    for ev, path, base, argv in _child_execs(events, root_pid):
+        if base == "crontab" and not ({"-l", "-r"} & set(argv[1:])):
+            _grp(findings, "persistence.crontab_exec", f"crontab edit via {argv}", ["T1053.003"], "medium",
+                 [_ref(ev, path=path, argv=argv)])
+        elif base == "systemctl" and {"enable", "daemon-reload"} & set(argv[1:]):
+            _grp(findings, "persistence.systemctl_enable", f"systemctl {argv[1:]}", ["T1543.002"], "medium",
+                 [_ref(ev, path=path, argv=argv)])
+        elif base in ("at", "batch"):
+            _grp(findings, "persistence.at_exec", f"{base} job scheduling via {argv}", ["T1053.002"], "medium",
+                 [_ref(ev, path=path, argv=argv)])
+    return findings
+
+
+def rule_defense_evasion(events, root_pid):
+    findings = []
+    hist = [(e, p, "write") for e, p in _write_opens(events) if HISTORY_RX.search(p)]
+    hist += [(e, p, "unlink") for e, p in _unlinks(events) if HISTORY_RX.search(p)]
+    if hist:
+        _grp(findings, "evasion.history_tamper", f"{len(hist)} write/unlink on shell-history file(s)", ["T1070.003"],
+             "medium", [_ref(e, path=p, access=a) for e, p, a in hist])
+    logs = [(e, p, "write") for e, p in _write_opens(events) if p.startswith("/var/log/")]
+    logs += [(e, p, "unlink") for e, p in _unlinks(events) if p.startswith("/var/log/")]
+    if logs:
+        _grp(findings, "evasion.log_tamper", f"{len(logs)} write/unlink under /var/log", ["T1070.002"], "medium",
+             [_ref(e, path=p, access=a) for e, p, a in logs])
+    for ev in events:
+        if ev["name"] in ("chmod", "fchmod", "fchmodat") and isinstance(ev["args"].get("mode"), int) \
+                and ev["args"]["mode"] & 0o6000:
+            _grp(findings, "evasion.setuid_chmod", f"{ev['name']} sets setuid/setgid (mode {oct(ev['args']['mode'])})",
+                 ["T1548.001"], "medium", [_ref(ev, mode=oct(ev["args"]["mode"]), path=ev["args"].get("pathname"))])
+    for ev, path, base, argv in _child_execs(events, root_pid):
+        if base in SECURE_DELETE_EXEC:
+            _grp(findings, "evasion.secure_delete", f"{base} {argv[1:]}", ["T1070.004"], "medium",
+                 [_ref(ev, path=path, argv=argv)])
+    return findings
+
+
+def rule_privesc(events, root_pid):
+    findings = []
+    sud = [(e, p) for e, p in _write_opens(events) if SUDOERS_RX.search(p)]
+    if sud:
+        _grp(findings, "privesc.sudoers_write", f"{len(sud)} write(s) to sudoers", ["T1548.003"], "strong",
+             [_ref(e, path=p) for e, p in sud])
+    for ev, path, base, argv in _child_execs(events, root_pid):
+        if base in PRIVESC_EXEC:
+            _grp(findings, "privesc.exec", f"{base} {argv[1:]}", ["T1548.003"] if base == "sudo" else [], "weak",
+                 [_ref(ev, path=path, argv=argv)])
+    return findings
+
+
+def rule_discovery(events, root_pid):
+    # Individually weak by nature (ordinary programs read these too); the profile's check asks for breadth.
+    findings, by_suffix = [], {}
+    for ev, path, base, argv in _child_execs(events, root_pid):
+        if base in RECON_EXEC:
+            suffix, tid = RECON_EXEC[base]
+            by_suffix.setdefault((suffix, tid), []).append(_ref(ev, path=path, argv=argv))
+    for ev, path in _read_opens(events):
+        for suffix, tid, rx in RECON_READS:
+            if rx.search(path):
+                by_suffix.setdefault((suffix, tid), []).append(_ref(ev, path=path))
+                break
+    pids = {}
+    for ev, path in _read_opens(events):
+        m = PROC_PID_FILE_RX.match(path)
+        if m and int(m.group(1)) != ev["pid"]:
+            pids.setdefault(m.group(1), _ref(ev, path=path))
+    if len(pids) >= 10:
+        by_suffix.setdefault(("process_enum", "T1057"), []).extend(list(pids.values()))
+    for (suffix, tid), evs in sorted(by_suffix.items(), key=lambda kv: kv[1][0]["ref"]):
+        _grp(findings, f"discovery.{suffix}", f"{len(evs)} {suffix.replace('_', ' ')} observation(s)", [tid], "weak", evs)
+    return findings
+
+
+def rule_credential_memory(events, root_pid):
+    # Opening another process's /proc/<pid>/mem: used both to scrape credentials (T1003.007) and to inject (T1055.009);
+    # the capture cannot tell which, so strength stays medium and both hints are listed.
+    hits = {}
+    for ev, path in _read_opens(events):
+        m = PROC_MEM_RX.match(path)
+        if m and int(m.group(1)) != ev["pid"]:
+            hits.setdefault(path, _ref(ev, path=path))
+    if not hits:
+        return []
+    return [_finding("credential_access.foreign_proc_mem", f"opened {len(hits)} other process(es)' /proc/<pid>/mem",
+                     ["T1003.007", "T1055.009"], "medium", list(hits.values()), len(hits), distinct_pids=len(hits))]
+
+
+def rule_lateral_collection(events, root_pid):
+    findings = []
+    for ev, path, base, argv in _child_execs(events, root_pid):
+        if base in REMOTE_EXEC_TOOLS:
+            tid = REMOTE_EXEC_TOOLS[base]
+            _grp(findings, "lateral.remote_exec_tool", f"{base} {argv[1:]}", [tid] if tid else [], "medium",
+                 [_ref(ev, path=path, argv=argv)])
+        if base in ARCHIVE_TOOLS:
+            _grp(findings, "collection.archive_tool", f"{base} {argv[1:]}", ["T1560.001"], "medium",
+                 [_ref(ev, path=path, argv=argv)])
+        if base in TRANSFER_TOOLS:
+            tid = TRANSFER_TOOLS[base]
+            _grp(findings, "network.transfer_tool", f"{base} {argv[1:]}", [tid] if tid else [], "weak",
+                 [_ref(ev, path=path, argv=argv)])
+    for ev in events:
+        if ev["name"] != "connect":
+            continue
+        addr = ev["args"].get("addr")
+        if isinstance(addr, dict) and addr.get("sa_family") in ("AF_INET", "AF_INET6") \
+                and str(addr.get("sin_port") or addr.get("sin6_port")) == "22":
+            ip = addr.get("sin_addr") or addr.get("sin6_addr")
+            _grp(findings, "lateral.ssh_connect_attempt", f"connect to {ip}:22 -> ret {ev['ret']}", ["T1021.004"],
+                 "medium", [_ref(ev, dst=ip, port=22, ret=ev["ret"])])
+    staged = [(e, p) for e, p in _write_opens(events)
+              if _under(p, STAGING_DIRS) and not PACKER_NOISE.match(p) and STAGED_NAME_RX.search(os.path.basename(p))]
+    if staged:
+        _grp(findings, "collection.staging_write", f"{len(staged)} write(s) to staging-named file(s) in a scratch dir",
+             ["T1074.001"], "weak", [_ref(e, path=p) for e, p in staged])
+    return findings
+
+
+def rule_c2(events, root_pid):
+    # Repeated attempts at one non-loopback endpoint: the shape of a beacon / reconnect loop (the capture only
+    # shows attempts; a *round-trip* needs the fake-service network that is not built yet).
+    findings, grouped = [], {}
+    for ev in events:
+        if ev["name"] != "connect":
+            continue
+        addr = ev["args"].get("addr")
+        if not isinstance(addr, dict) or addr.get("sa_family") not in ("AF_INET", "AF_INET6"):
+            continue
+        ip = addr.get("sin_addr") or addr.get("sin6_addr")
+        port = str(addr.get("sin_port") or addr.get("sin6_port"))
+        try:
+            if _ip_scope(ipaddress.ip_address(ip)) == "loopback":
+                continue
+        except ValueError:
+            continue
+        grouped.setdefault((ip, port), []).append(_ref(ev, dst=ip, port=port, ret=ev["ret"]))
+    for (ip, port), evs in sorted(grouped.items(), key=lambda kv: kv[1][0]["ref"]):
+        if len(evs) >= 3:
+            _grp(findings, "c2.repeated_connect", f"{len(evs)} connect attempts to {ip}:{port}", [], "weak", evs,
+                 dst=ip, port=port)
+    return findings
+
+
+def rule_resource_hijack(events, root_pid):
+    findings = []
+    for ev, path, base, argv in _child_execs(events, root_pid):
+        if base.lower() in MINER_NAMES or any(MINER_ARGV_RX.search(a) for a in argv):
+            _grp(findings, "resource.miner_process", f"miner-like process {base} {argv[1:]}", ["T1496"], "strong",
+                 [_ref(ev, path=path, argv=argv)])
+    for ev in events:
+        if ev["name"] == "connect":
+            addr = ev["args"].get("addr")
+            if isinstance(addr, dict) and addr.get("sa_family") in ("AF_INET", "AF_INET6") \
+                    and str(addr.get("sin_port") or addr.get("sin6_port")) in STRATUM_PORTS:
+                ip = addr.get("sin_addr") or addr.get("sin6_addr")
+                _grp(findings, "resource.stratum_port_connect", f"connect to {ip}:{addr.get('sin_port')} (common pool port)",
+                     ["T1496"], "weak", [_ref(ev, dst=ip, ret=ev["ret"])])
+    return findings
+
+
+def rule_tracee_signatures(events, root_pid):
+    # Tracee's own detections, passed through verbatim and grouped per signature (one finding per name, with the
+    # distinct triggering paths listed -- a sweep like /proc/<pid>/mem over 150 pids is ONE observation, not 150).
+    grouped = {}
+    for ev in events:
+        if ev["name"] in SIGNATURE_EVENTS:
+            src = ev["args"].get("detectedFrom")
+            inner = {a.get("name"): a.get("value") for a in (src or {}).get("args", [])} if isinstance(src, dict) else {}
+            detail = inner.get("pathname") or inner.get("syscall_pathname") or ""
+            grouped.setdefault(ev["name"], []).append((_ref(ev, path=detail or None), detail))
+    findings = []
+    for name, rows in sorted(grouped.items(), key=lambda kv: kv[1][0][0]["ref"]):
+        paths = sorted({d for _, d in rows if d})
+        findings.append(_finding(f"tracee.signature.{name}", f"Tracee signature {name} x{len(rows)}"
+                                 + (f" over {len(paths)} distinct path(s), e.g. {paths[0]}" if paths else ""),
+                                 VERIFIED_SIGNATURE_HINTS.get(name, []), "n/a", [r for r, _ in rows], len(rows),
+                                 distinct_paths=len(paths), sample_paths=paths[:5]))
+    return findings
+
+
+# Family name -> rules. Tracee passthrough is always cheap and uncontroversial, so it is its own family that every
+# profile includes.
+RULE_FAMILIES = {
+    "impact": [rule_impact],
+    "persistence": [rule_persistence],
+    "defense_evasion": [rule_defense_evasion],
+    "privesc": [rule_privesc],
+    "discovery": [rule_discovery],
+    "credential": [rule_credential_memory],
+    "lateral_collection": [rule_lateral_collection],
+    "c2": [rule_c2],
+    "resource": [rule_resource_hijack],
+    "signatures": [rule_tracee_signatures],
+}
+ALL_FAMILIES = tuple(RULE_FAMILIES)
+
+
+# Decoy-backed rules: run over decoy_after.json (guest/decoys.py scan), not over events. A decoy diff is ground truth
+# about what the guest looked like afterwards, independent of whether the capture saw the syscall.
+def _dref(key, **detail) -> dict:
+    return {"ref": f"decoy_after.json#{key}", "event": "decoy_scan", **detail}
+
+
+def rule_decoys(decoy: dict) -> list[dict]:
+    findings = []
+    mod = decoy.get("decoy_modified_detail") or []
+    missing = decoy.get("decoy_missing") or []
+    new = decoy.get("new_files_detail") or []
+    gone = [m for m in mod if m.get("token_retained") is False]
+    if mod:
+        _grp(findings, "decoy.files_modified", f"{len(mod)}/{decoy.get('decoy_total')} decoys changed on disk", [], "strong",
+             [_dref("decoy_modified_detail", path=m["path"]) for m in mod], distinct_files=len(mod))
+    if missing:
+        _grp(findings, "decoy.files_missing", f"{len(missing)}/{decoy.get('decoy_total')} decoys deleted or moved", [],
+             "strong", [_dref("decoy_missing", path=p) for p in missing], distinct_files=len(missing))
+    enc = [m for m in gone if (m.get("entropy_after") or 0) >= HIGH_ENTROPY]
+    new_hi = [n for n in new if (n.get("entropy") or 0) >= HIGH_ENTROPY]
+    if len(enc) >= DECOY_HIT_THRESHOLD or (len(new_hi) >= DECOY_HIT_THRESHOLD and len(mod) + len(missing) >= DECOY_HIT_THRESHOLD):
+        ev = [_dref("decoy_modified_detail", path=m["path"], entropy=m["entropy_after"]) for m in enc]
+        ev += [_dref("new_files_detail", path=n["path"], entropy=n["entropy"]) for n in new_hi]
+        _grp(findings, "impact.decoy_encryption_like",
+             f"{len(enc)} decoys rewritten as high-entropy data (token gone), {len(new_hi)} new high-entropy files beside them",
+             ["T1486"], "strong", ev, rewritten_in_place=len(enc), new_high_entropy=len(new_hi))
+    low = [m for m in gone if (m.get("entropy_after") if m.get("entropy_after") is not None else 9) < LOW_ENTROPY
+           and m["path"].rsplit(".", 1)[-1] not in ("txt", "csv", "md", "sql", "conf", "log", "html", "json", "ini")]
+    low += [m for m in gone if (m.get("size_after") or 0) == 0 and m not in low]
+    if len(low) >= DECOY_HIT_THRESHOLD:
+        _grp(findings, "impact.decoy_overwritten", f"{len(low)} decoys overwritten with low-entropy / empty content",
+             ["T1485"], "medium", [_dref("decoy_modified_detail", path=m["path"]) for m in low])
+    notes = [n["path"] for n in new if RANSOM_NOTE_RX.search(n["path"])]
+    if notes:
+        _grp(findings, "decoy.ransom_note_like_file", f"{len(notes)} ransom-note-named new file(s) beside decoys",
+             ["T1486"], "medium", [_dref("new_files_detail", path=p) for p in notes])
+    staged = [x for x in decoy.get("staged_new_files") or [] if not PACKER_NOISE.match(x["path"])]
+    bundles = [x for x in staged if (x.get("decoy_paths_inside_total") or 0) >= DECOY_HIT_THRESHOLD]
+    if bundles:
+        _grp(findings, "collection.decoy_paths_in_output",
+             f"{len(bundles)} output file(s) written by the run list {DECOY_HIT_THRESHOLD}+ decoy file paths in clear",
+             [], "strong", [_dref("staged_new_files", path=x["path"], decoy_paths=x["decoy_paths_inside_total"],
+                                  entropy=x["entropy"]) for x in bundles])
+        enc = [x for x in bundles if (x.get("entropy") or 0) >= HIGH_ENTROPY]
+        if enc:
+            _grp(findings, "collection.decoy_encrypted_bundle",
+                 f"{len(enc)} high-entropy output file(s) carrying decoy paths: decoys encrypted into a separate bundle",
+                 ["T1560"], "strong", [_dref("staged_new_files", path=x["path"], entropy=x["entropy"],
+                                             decoy_paths=x["decoy_paths_inside_total"]) for x in enc])
+    leaks = [h for h in decoy.get("canary_hits") or [] if h["found_in"] != h["origin"]]
+    if leaks:
+        std = [h for h in leaks if os.path.basename(h["found_in"]) in ("target.stdout", "target.stderr")]
+        _grp(findings, "decoy.canary_surfaced",
+             f"{len({h['token'] for h in leaks})} canary token(s) surfaced outside their decoy file "
+             f"({len(std)} in the target's stdout/stderr)", [], "strong",
+             [_dref("canary_hits", token=h["token"], found_in=h["found_in"], encoding=h["encoding"]) for h in leaks],
+             tokens=sorted({h["token"] for h in leaks}), in_output=bool(std))
+    for ch in decoy.get("watch_changes") or []:
+        path = ch["path"]
+        # watch entries are templates ("~/.bashrc", "/etc/cron.d"); a dir needs a child name to match the file regexes
+        h = next(((l, t, st) for l, t, st, rx in PERSISTENCE_PATHS if rx.search(path) or rx.search(path + "/x")), None)
+        label, tid, _ = h if h else ("watched_location", None, None)
+        if path.endswith("sudoers") or path.endswith("sudoers.d"):
+            label, tid = "sudoers", "T1548.003"
+        _grp(findings, f"persistence.fs_diff.{label}", f"watched location changed after the run: {path}",
+             [tid] if tid else [], "strong", [_dref("watch_changes", path=path, detail={k: v for k, v in ch.items() if k != 'path'})])
+    return findings
+
+
+RULES = [rule_sensitive_file_access, rule_network_connect_attempts, rule_child_processes]  # base set: always on
+
+
+def analyze_events(events: list[dict], target: str | None = None, families=None, decoy: dict | None = None) -> dict:
+    """families=None -> base rules only (the original behaviour). Pass family names (see RULE_FAMILIES), or
+    ALL_FAMILIES for an unclassified sample. `decoy` = parsed decoy_after.json, if the run seeded decoys."""
     root_pid = events[0]["pid"] if events else None  # first event of a tree-scoped capture = the target root
+    fams = list(dict.fromkeys(families or ()))
+    unknown = [f for f in fams if f not in RULE_FAMILIES]
+    if unknown:
+        raise ValueError(f"unknown rule families {unknown}; known: {sorted(RULE_FAMILIES)}")
     findings = []
     for rule in RULES:
         findings.extend(rule(events, root_pid))
+    for fam in fams:
+        for rule in RULE_FAMILIES[fam]:
+            findings.extend(rule(events, root_pid))
+    if decoy:
+        findings.extend(rule_decoys(decoy))
     return {
-        "schema": 1, "target": target, "root_pid": root_pid, "event_total": len(events),
+        "schema": 2, "target": target, "root_pid": root_pid, "event_total": len(events),
+        "families": fams, "decoys_scanned": bool(decoy),
         "signals": sorted({f["rule_id"] for f in findings}),
         "findings": findings,
         "note": "Observed signals in a sealed lab; not a capability label and not evidence of field efficacy.",
     }
 
 
-def analyze_evidence(evidence_dir: Path) -> dict:
+def analyze_evidence(evidence_dir: Path, families=None) -> dict:
     # Evidence dir = one orchestrator capture (events.jsonl + done.json). Writes behavior_report.json beside it.
+    # decoy_after.json is untrusted guest output: parsed defensively, ignored if malformed.
     evidence_dir = Path(evidence_dir)
     target = None
     try:
         target = json.loads((evidence_dir / "done.json").read_text()).get("target")
     except (OSError, ValueError):
         pass
-    report = analyze_events(load_events(evidence_dir / "events.jsonl"), target)
+    decoy = None
+    try:
+        decoy = json.loads((evidence_dir / "decoy_after.json").read_text())
+        if not isinstance(decoy, dict):
+            decoy = None
+    except (OSError, ValueError):
+        pass
+    report = analyze_events(load_events(evidence_dir / "events.jsonl"), target, families, decoy)
     (evidence_dir / REPORT_NAME).write_text(json.dumps(report, indent=1, ensure_ascii=False))
     return report
 
@@ -211,11 +694,13 @@ def analyze_evidence(evidence_dir: Path) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Tier 2: run the rule layer over a captured evidence directory")
     ap.add_argument("evidence_dir")
+    ap.add_argument("--families", default="", help="comma-separated rule families, or 'all' (default: base rules only)")
     args = ap.parse_args()
     if not (Path(args.evidence_dir) / "events.jsonl").is_file():
         print(f"No events.jsonl in {args.evidence_dir}", file=sys.stderr)
         sys.exit(1)
-    report = analyze_evidence(Path(args.evidence_dir))
+    fams = list(ALL_FAMILIES) if args.families == "all" else [f for f in args.families.split(",") if f]
+    report = analyze_evidence(Path(args.evidence_dir), fams)
     print(f"{report['target']}: {report['event_total']} events, signals: {', '.join(report['signals']) or 'none'}")
     for f in report["findings"]:
         print(f"  [{f['rule_id']}] {f['description']}  x{f['count']}  hints={f['attack_hints']}")

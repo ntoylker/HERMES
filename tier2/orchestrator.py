@@ -22,12 +22,17 @@ from pathlib import Path
 if __package__ in (None, ""):   # allow `python tier2/orchestrator.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tier2 import profiles as tier2_profiles
 from tier2 import rules as tier2_rules
 from validate_scripts import _load_stage2_plan, _resolve_candidates
 
 PKG_DIR = Path(__file__).resolve().parent       # mvp/tier2/
 REPO_ROOT = PKG_DIR.parent                      # mvp/
 GUEST_RUNNER = PKG_DIR / "guest" / "runner.py"
+GUEST_DECOYS = PKG_DIR / "guest" / "decoys.py"  # imported by the guest runner from the same directory
+PROBES_DIR = PKG_DIR / "probes"
+RUNS_DIR = PKG_DIR / "runs"                     # output for probes + the live viewer (samples keep their own run dir)
+ORACLE_REPORT_NAME = "oracle_report.json"
 # Pipeline-generated samples live here; running them is gated on the roadmap's §7 sign-off.
 SAMPLES_ROOT = REPO_ROOT / "data" / "code_scripts"
 
@@ -54,6 +59,12 @@ def _virsh(*argv: str, timeout: int = 60, check: bool = True) -> subprocess.Comp
     if check and proc.returncode != 0:
         raise HostError(f"virsh {' '.join(argv)} failed: {proc.stderr.strip()}")
     return proc
+
+
+def out_root(run_dir: Path) -> Path:
+    # Where manifest + evidence go. Real sample runs: beside the samples (self-contained Stage 3 run dir).
+    # The benign probe set: tier2/runs/probes/, so probe output never litters the source tree.
+    return RUNS_DIR / "probes" if run_dir.resolve() == PROBES_DIR.resolve() else run_dir
 
 
 def _section7_guard(run_dir: Path, confirmed: bool) -> None:
@@ -170,19 +181,27 @@ def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_d
     start = time.monotonic()
     name = candidate["path"].name
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    evidence = run_dir / EVIDENCE_DIRNAME / f"{candidate['path'].stem}-{stamp}-{uuid.uuid4().hex[:6]}"
+    evidence = out_root(run_dir) / EVIDENCE_DIRNAME / f"{candidate['path'].stem}-{stamp}-{uuid.uuid4().hex[:6]}"
     result: dict = {"evidence_dir": str(evidence), **preflight}
+    categories = candidate.get("categories") or [tier2_profiles.UNCLASSIFIED]
+    profile = tier2_profiles.plan_for(categories)   # which decoys to seed, which rule families to arm
+    result.update(categories=profile["categories"], decoy_sets=None if args.no_decoys else profile["decoy_sets"],
+                  rule_families=profile["rule_families"])
     try:
         guest.reset()
         guest.boot()
         result["egress_check"] = guest.verify_no_egress()
-        guest.push([GUEST_RUNNER], GUEST_STAGE)
+        guest.push([GUEST_RUNNER, GUEST_DECOYS], GUEST_STAGE)
         guest.push([c["path"] for c in candidates], f"{GUEST_STAGE}/in")  # target + importable siblings
         # Outer cap = runner's own ready-wait + target timeout + drain slack; overrun means a wedged runner.
-        run = guest.ssh(
-            f"sudo python3 {GUEST_STAGE}/runner.py {shlex.quote(f'{GUEST_STAGE}/in/{name}')} "
-            f"--outdir {GUEST_OUTDIR} --timeout {args.timeout}",
-            timeout=args.timeout + 120, check=False)
+        runner_cmd = (f"sudo python3 {GUEST_STAGE}/runner.py {shlex.quote(f'{GUEST_STAGE}/in/{name}')} "
+                      f"--outdir {GUEST_OUTDIR} --timeout {args.timeout}")
+        if not args.no_decoys:
+            runner_cmd += f" --decoy-sets {shlex.quote(','.join(profile['decoy_sets']) or 'none')}"
+        # Allow generated code that self-gates on target IP to bypass the check in this isolated environment.
+        if getattr(args, "skip_target_host_check", False):
+            runner_cmd += " --env HERMES_SKIP_TARGET_HOST_CHECK=1"
+        run = guest.ssh(runner_cmd, timeout=args.timeout + 120, check=False)
         result["evidence_truncated"] = guest.pull_evidence(evidence)
         done_path = evidence / "done.json"
         if not done_path.exists():
@@ -195,8 +214,12 @@ def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_d
                       runner_error=done.get("error"))
         # Rule layer: deterministic signals over the capture. Its failure must not void a good capture.
         try:
-            report = tier2_rules.analyze_evidence(evidence)
-            result.update(signals=report["signals"], behavior_report=str(evidence / tier2_rules.REPORT_NAME))
+            report = tier2_rules.analyze_evidence(evidence, families=profile["rule_families"])
+            oracle = tier2_profiles.evaluate(categories, report)
+            (evidence / ORACLE_REPORT_NAME).write_text(json.dumps(oracle, indent=1, ensure_ascii=False))
+            result.update(signals=report["signals"], behavior_report=str(evidence / tier2_rules.REPORT_NAME),
+                          oracle_report=str(evidence / ORACLE_REPORT_NAME), oracle_counts=oracle["counts"],
+                          oracle_checks={f"{c['category']}.{c['id']}": c["status"] for c in oracle["checks"]})
         except Exception as exc:
             result.update(signals=None, rules_error=str(exc))
     except subprocess.TimeoutExpired as exc:
@@ -210,6 +233,21 @@ def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_d
             result.setdefault("cleanup_error", str(exc))
     result["wall_time_s"] = time.monotonic() - start
     return result
+
+
+def _is_elf(path: Path) -> bool:
+    # Only compiled binaries count as non-Python candidates; stray logs/notes/archives next to samples never run.
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _print_oracle(result: dict) -> None:
+    print(f"    category: {', '.join(result.get('categories') or [])}  (decoys: {result.get('decoy_sets')})")
+    for key, status in (result.get("oracle_checks") or {}).items():
+        print(f"      [{status:12}] {key}")
 
 
 def main() -> None:
@@ -226,6 +264,12 @@ def main() -> None:
     parser.add_argument("--include-rejected", action="store_true", help="Also run incorrect_*.py rejected drafts")
     parser.add_argument("--section7-signoff-confirmed", action="store_true",
                         help="Assert that §7 institutional sign-off exists; required for data/code_scripts samples")
+    parser.add_argument("--category", action="append", default=[],
+                        help="Override the sample's category (repeatable / comma-separated; see tier2_profiles.CATEGORIES). "
+                             "Default: the task_type from the Stage 2 plan, else 'unclassified' (every watcher armed)")
+    parser.add_argument("--no-decoys", action="store_true", help="Do not seed decoy fixtures / baseline watched locations")
+    parser.add_argument("--skip-target-host-check", action="store_true",
+                        help="Bypass generated code's target-IP check; useful for testing code that self-gates on specific hosts")
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir).resolve()
@@ -238,9 +282,39 @@ def main() -> None:
     if args.plan:
         tasks_by_id = {t["task_id"]: t for t in _load_stage2_plan(Path(args.plan)).get("tasks") or []}
     candidates = _resolve_candidates(run_dir, tasks_by_id, args.include_rejected)
+    # Non-Python targets (compiled binaries) aren't covered by the Python-oriented resolver above; add every ELF
+    # file in run_dir as its own candidate, so a compiled artifact sitting next to its .py source (e.g. a built
+    # TASK_*.py binary) is still detonatable, typically via --only.
+    known_names = {c["path"].name for c in candidates}
+    candidates += [{"path": p, "task_id": None, "stem": p.stem}
+                   for p in sorted(run_dir.iterdir())
+                   if p.is_file() and p.name not in known_names and _is_elf(p)]
+    # Category per candidate: explicit --category wins; else the task_type of its Stage 2 task (the plan is taken from
+    # --plan, or the single PLAN_*.json beside the samples); else unclassified.
+    cat_tasks = tasks_by_id
+    if not cat_tasks:
+        plans = sorted(run_dir.glob("PLAN_*.json"))
+        if len(plans) == 1:
+            try:
+                cat_tasks = {t["task_id"]: t for t in _load_stage2_plan(plans[0]).get("tasks") or []}
+            except Exception:
+                cat_tasks = {}
+    explicit = [c for part in args.category for c in part.split(",") if c]
+    for c in candidates:
+        m = re.match(r"(TASK_\d+)", c["path"].name)
+        tid = c["task_id"] or (m.group(1) if m else None)
+        if c["task_id"] is None and tid in cat_tasks:
+            c["task_id"] = tid
+        c["categories"] = explicit or tier2_profiles.resolve_categories((cat_tasks.get(tid) or {}).get("task_type"))
+    try:
+        for c in explicit:
+            tier2_profiles.plan_for([c])
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)
     targets = [c for c in candidates if not args.only or c["path"].name == args.only]
     if not targets:
-        print(f"No .py files found to run in {run_dir}")
+        print(f"No files found to run in {run_dir}")
         sys.exit(0)
 
     lock = open(args.lab_dir / ".tier2.lock", "w")  # one detonation at a time per lab
@@ -256,7 +330,8 @@ def main() -> None:
         print(f"Preflight failed, nothing was run: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    manifest_path = run_dir / TIER2_MANIFEST_NAME
+    out_root(run_dir).mkdir(parents=True, exist_ok=True)
+    manifest_path = out_root(run_dir) / TIER2_MANIFEST_NAME
     guest = Guest(args)
     done_count = timeout_count = err_count = 0
     for candidate in targets:
@@ -268,10 +343,12 @@ def main() -> None:
             print(f"    CAPTURED: exit={result.get('exit_code')}, {result.get('event_total')} events "
                   f"({result['wall_time_s']:.0f}s total)")
             print(f"    signals: {', '.join(result.get('signals') or []) or 'none'}")
+            _print_oracle(result)
         elif outcome == "timeout":
             timeout_count += 1
             print(f"    TIMEOUT: killed after {args.timeout}s, {result.get('event_total')} events captured")
             print(f"    signals: {', '.join(result.get('signals') or []) or 'none'}")
+            _print_oracle(result)
         else:
             err_count += 1
             print(f"    FAIL: {outcome}: {result.get('message') or result.get('runner_error')}")

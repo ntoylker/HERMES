@@ -54,3 +54,6 @@ data/code_scripts_PAST/stage3_mvp_test_20260910_20_21_52/*.spec
 # gitignore is last-match-wins, and `!data/code_scripts/**` would otherwise re-include evidence written
 # into a run dir there.
 **/tier2_evidence/
+
+# Tier 2 generated output (probe + live-viewer runs; sample runs write beside their samples)
+tier2/runs/
