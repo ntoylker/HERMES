@@ -1,9 +1,9 @@
-"""Unit tests for tier2_rules.py on synthetic Tracee events (no VM, no execution). Run: python -m unittest test_tier2_rules"""
+"""Unit tests for tier2/rules.py on synthetic Tracee events (no VM, no execution). Run: python -m unittest tier2.tests.test_rules"""
 
 import errno
 import unittest
 
-import tier2_rules as R
+from tier2 import rules as R
 
 ROOT = 100
 

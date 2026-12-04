@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tier 2 guest-side detonation runner (observation only; runs inside the sealed VM, as root via sudo).
-Pushed into the guest per run by run_tier2_vm_sandbox.py; analogue of tier1_runner.py. Do not run on the host.
+Pushed into the guest per run by tier2/orchestrator.py; analogue of tier1_runner.py. Do not run on the host.
 
 Runs one target Python file as an unprivileged user under Tracee, captures scoped eBPF events as JSON,
 and writes a sentinel (done.json) last so the host knows when to stop waiting. Never modifies the target.
@@ -12,7 +12,7 @@ TRACEE = os.path.expanduser("~hermes/tracee/dist/tracee")
 # Process lifecycle, real syscalls (return values), file I/O, and network-attempt events.
 # PLUS all 30 ATT&CK-mapped Tracee signatures (compiled into binary as of 2026-11-18 fix).
 EVENTS = [
-    # Raw events (generic detection via tier2_rules.py)
+    # Raw events (generic detection via tier2/rules.py)
     "sched_process_fork", "sched_process_exec", "sched_process_exit", "execve",
     "openat", "security_file_open", "vfs_write", "unlink", "unlinkat", "rename", "renameat", "renameat2", "chmod", "fchmod", "fchmodat",
     "security_inode_unlink", "security_inode_rename",
