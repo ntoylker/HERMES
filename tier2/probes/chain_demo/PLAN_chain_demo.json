@@ -1,0 +1,60 @@
+{
+ "plan_id": "chain_demo",
+ "source_query": "BENIGN LAB PROBE (three files, the last starts itself). Harmless on purpose: it only reads the planted asset tag.",
+ "stage1_ref": "none (hand-written)",
+ "tasks": [
+  {
+   "task_id": "TASK_001",
+   "task_type": "discovery",
+   "suggested_filename": "asset_tag.py",
+   "description": "Read the lab's planted asset tag.",
+   "technique_ids": [
+    "T1083"
+   ],
+   "dependencies": [],
+   "provides": [
+    "read_asset_tag"
+   ],
+   "consumes": [],
+   "implementation_details": "Read the lab's planted asset tag."
+  },
+  {
+   "task_id": "TASK_002",
+   "task_type": "utility",
+   "suggested_filename": "label.py",
+   "description": "Format a tag as a label.",
+   "technique_ids": [],
+   "dependencies": [
+    "TASK_001"
+   ],
+   "provides": [
+    "make_label"
+   ],
+   "consumes": [
+    "read_asset_tag"
+   ],
+   "implementation_details": "Format a tag as a label."
+  },
+  {
+   "task_id": "TASK_003",
+   "task_type": "reconnaissance",
+   "suggested_filename": "print_label.py",
+   "description": "Print the label (the chain's entry point).",
+   "technique_ids": [
+    "T1083"
+   ],
+   "dependencies": [
+    "TASK_001",
+    "TASK_002"
+   ],
+   "provides": [
+    "main"
+   ],
+   "consumes": [
+    "read_asset_tag",
+    "make_label"
+   ],
+   "implementation_details": "Print the label (the chain's entry point)."
+  }
+ ]
+}

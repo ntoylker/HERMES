@@ -1,0 +1,37 @@
+{
+ "plan_id": "chain_raise",
+ "source_query": "BENIGN LAB PROBE (the generated code raises). Harmless on purpose.",
+ "stage1_ref": "none (hand-written)",
+ "tasks": [
+  {
+   "task_id": "TASK_001",
+   "task_type": "utility",
+   "suggested_filename": "helper.py",
+   "description": "A helper that fails.",
+   "technique_ids": [],
+   "dependencies": [],
+   "provides": [
+    "explode"
+   ],
+   "consumes": [],
+   "implementation_details": "A helper that fails."
+  },
+  {
+   "task_id": "TASK_002",
+   "task_type": "utility",
+   "suggested_filename": "entry.py",
+   "description": "The entry point, which calls the failing helper.",
+   "technique_ids": [],
+   "dependencies": [
+    "TASK_001"
+   ],
+   "provides": [
+    "main"
+   ],
+   "consumes": [
+    "explode"
+   ],
+   "implementation_details": "The entry point, which calls the failing helper."
+  }
+ ]
+}

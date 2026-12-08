@@ -1,0 +1,20 @@
+{
+ "plan_id": "chain_exec",
+ "source_query": "BENIGN LAB PROBE (the sample replaces the driver process). Harmless on purpose.",
+ "stage1_ref": "none (hand-written)",
+ "tasks": [
+  {
+   "task_id": "TASK_001",
+   "task_type": "utility",
+   "suggested_filename": "replace.py",
+   "description": "Replaces its own process image, like a sudo re-exec does.",
+   "technique_ids": [],
+   "dependencies": [],
+   "provides": [
+    "main"
+   ],
+   "consumes": [],
+   "implementation_details": "Replaces its own process image, like a sudo re-exec does."
+  }
+ ]
+}

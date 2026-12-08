@@ -313,7 +313,8 @@ def scan(outdir: str, work_dir: str) -> dict:
     scan_roots = [work_dir] + [fs_root + r for r in ("/tmp", "/var/tmp", "/dev/shm", "/opt", "/var/www")] + [home]
     extra = [os.path.join(outdir, n) for n in ("target.stdout", "target.stderr")]   # scanned explicitly, once each
     skip = {os.path.join(outdir, n) for n in (MANIFEST_NAME, AFTER_NAME, "events.jsonl", "tracee.log", "tracee.err",
-                                              "done.json", "done.json.tmp", "work_listing.json")} | set(extra)
+                                              "done.json", "done.json.tmp", "work_listing.json",
+                                              "chain_log.jsonl")} | set(extra)    # the chain driver's own log is not sample output
     for p, d in decoy_paths.items():              # an untouched original is not a leak (a modified one still is not
         if _sha256_file(p) == d["sha256"]:        # a *copy*, but its token may be gone anyway)
             skip.add(p)

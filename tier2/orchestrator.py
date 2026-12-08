@@ -1,7 +1,13 @@
-"""Tier 2 (host side): behavioral capture of each candidate file inside a snapshot-reset, no-egress KVM guest
-under Tracee eBPF monitoring (rung 4 of the functional-code ladder, docs/STAGE4_ROADMAP.md). Per file: revert
-the guest to its clean snapshot, boot it, verify containment, push the file, run guest/runner.py, pull
-the capture back, and append one record to tier2_manifest.jsonl. Capture only -- no oracle or label yet.
+"""Tier 2 (host side): behavioral capture inside a snapshot-reset, no-egress KVM guest under Tracee eBPF monitoring
+(rung 4 of the functional-code ladder, docs/STAGE4_ROADMAP.md).
+
+Default = a CHAIN RUN: the Stage 3 Plan is the unit under test. Revert the guest to its clean snapshot, boot it, verify
+containment, push the Plan's files, start the final file(s) once through guest/chain_driver.py (the dependencies run
+through their imports), pull the capture back, run the rule layer and the oracle, and write run_report.json. Every run
+leaves a run_report.json -- completed, timed out, host/runner error, or not runnable (a Plan nothing can start is
+reported with the reason, no VM is booted, nothing is patched).
+`--only FILE` runs one file on its own and `--each` runs every file of a folder separately (debugging, the benign probes).
+Observation only: observed / not_observed / untestable, never a verdict.
 Must run on the dedicated Linux detonation host (libvirt/KVM), never the dev machine.
 """
 
@@ -22,6 +28,7 @@ from pathlib import Path
 if __package__ in (None, ""):   # allow `python tier2/orchestrator.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from tier2 import chain as tier2_chain
 from tier2 import profiles as tier2_profiles
 from tier2 import rules as tier2_rules
 from validate_scripts import _load_stage2_plan, _resolve_candidates
@@ -30,6 +37,7 @@ PKG_DIR = Path(__file__).resolve().parent       # mvp/tier2/
 REPO_ROOT = PKG_DIR.parent                      # mvp/
 GUEST_RUNNER = PKG_DIR / "guest" / "runner.py"
 GUEST_DECOYS = PKG_DIR / "guest" / "decoys.py"  # imported by the guest runner from the same directory
+GUEST_DRIVER = tier2_chain.GUEST_DRIVER         # starts a chain's final file(s) inside the guest
 DEFAULT_PERF_BUFFER_PAGES = 8192                # Tracee per-CPU perf buffer, 32 MB/CPU (stress-tested: tier2/stress.py)
 PROBES_DIR = PKG_DIR / "probes"
 RUNS_DIR = PKG_DIR / "runs"                     # output for probes + the live viewer (samples keep their own run dir)
@@ -65,8 +73,9 @@ def _virsh(*argv: str, timeout: int = 60, check: bool = True) -> subprocess.Comp
 
 def out_root(run_dir: Path) -> Path:
     # Where manifest + evidence go. Real sample runs: beside the samples (self-contained Stage 3 run dir).
-    # The benign probe set: tier2/runs/probes/, so probe output never litters the source tree.
-    return RUNS_DIR / "probes" if run_dir.resolve() == PROBES_DIR.resolve() else run_dir
+    # The benign probe set (and the chain demos inside it): tier2/runs/probes/, so probe output never litters the source tree.
+    r = run_dir.resolve()
+    return RUNS_DIR / "probes" if r == PROBES_DIR.resolve() or PROBES_DIR.resolve() in r.parents else run_dir
 
 
 def _section7_guard(run_dir: Path, confirmed: bool) -> None:
@@ -205,25 +214,24 @@ def run_notes(timed_out: bool, timeout_s: int, truncated: bool) -> dict:
     return {"timed_out": timed_out, "timeout_s": timeout_s, "evidence_truncated": truncated, "notes": notes}
 
 
-def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_dir: Path, preflight: dict) -> dict:
+def _vm_run(args, guest: Guest, *, evidence: Path, push_files: list[Path], runner_target: str, profile: dict,
+            timeout_s: int, preflight: dict) -> dict:
+    """The one in-VM run that single-file and chain runs share: revert, boot, containment check, push, runner, pull, rule
+    layer, oracle, revert. `profile` = what to arm (profiles.plan_for / chain_plan). Always returns a result dict; the full
+    oracle rides along under "_oracle" for the caller to pop (it does not belong in the manifest line)."""
     start = time.monotonic()
-    name = candidate["path"].name
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    evidence = out_root(run_dir) / EVIDENCE_DIRNAME / f"{candidate['path'].stem}-{stamp}-{uuid.uuid4().hex[:6]}"
     result: dict = {"evidence_dir": str(evidence), **preflight}
-    categories = candidate.get("categories") or [tier2_profiles.UNCLASSIFIED]
-    profile = tier2_profiles.plan_for(categories)   # which decoys to seed, which rule families to arm
-    timeout_s = args.timeout if args.timeout is not None else profile["timeout_s"]
-    result.update(categories=profile["categories"], decoy_sets=None if args.no_decoys else profile["decoy_sets"],
+    categories = profile["categories"]
+    result.update(categories=categories, decoy_sets=None if args.no_decoys else profile["decoy_sets"],
                   rule_families=profile["rule_families"], timeout_s=timeout_s, perf_buffer_pages=args.perf_buffer_pages)
     try:
         guest.reset()
         guest.boot()
         result["egress_check"] = guest.verify_no_egress()
         guest.push([GUEST_RUNNER, GUEST_DECOYS], GUEST_STAGE)
-        guest.push([c["path"] for c in candidates], f"{GUEST_STAGE}/in")  # target + importable siblings
+        guest.push(push_files, f"{GUEST_STAGE}/in")  # target + importable siblings
         # Outer cap = runner's own ready-wait + target timeout + drain slack; overrun means a wedged runner.
-        runner_cmd = (f"sudo python3 {GUEST_STAGE}/runner.py {shlex.quote(f'{GUEST_STAGE}/in/{name}')} "
+        runner_cmd = (f"sudo python3 {GUEST_STAGE}/runner.py {shlex.quote(f'{GUEST_STAGE}/in/{runner_target}')} "
                       f"--outdir {GUEST_OUTDIR} --timeout {timeout_s} --perf-buffer-pages {args.perf_buffer_pages}")
         if not args.no_decoys:
             runner_cmd += f" --decoy-sets {shlex.quote(','.join(profile['decoy_sets']) or 'none')}"
@@ -244,12 +252,12 @@ def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_d
         # Rule layer: deterministic signals over the capture. Its failure must not void a good capture.
         try:
             report = tier2_rules.analyze_evidence(evidence, families=profile["rule_families"])
-            oracle = tier2_profiles.evaluate(categories, report)
+            oracle = tier2_profiles.evaluate(categories, report, plan=profile)
             oracle.update(run_notes(bool(done.get("timed_out")), timeout_s, bool(result.get("evidence_truncated"))))
             (evidence / ORACLE_REPORT_NAME).write_text(json.dumps(oracle, indent=1, ensure_ascii=False))
             result.update(signals=report["signals"], behavior_report=str(evidence / tier2_rules.REPORT_NAME),
                           oracle_report=str(evidence / ORACLE_REPORT_NAME), oracle_counts=oracle["counts"], notes=oracle["notes"],
-                          oracle_checks={f"{c['category']}.{c['id']}": c["status"] for c in oracle["checks"]})
+                          oracle_checks={f"{c['category']}.{c['id']}": c["status"] for c in oracle["checks"]}, _oracle=oracle)
         except Exception as exc:
             result.update(signals=None, rules_error=str(exc))
     except subprocess.TimeoutExpired as exc:
@@ -263,6 +271,76 @@ def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_d
             result.setdefault("cleanup_error", str(exc))
     result["wall_time_s"] = time.monotonic() - start
     return result
+
+
+def _evidence_dir(run_dir: Path, label: str) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return out_root(run_dir) / EVIDENCE_DIRNAME / f"{label}-{stamp}-{uuid.uuid4().hex[:6]}"
+
+
+def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_dir: Path, preflight: dict) -> dict:
+    """One file on its own (--only / --each), armed by its own category (or --category)."""
+    profile = tier2_profiles.plan_for(candidate.get("categories") or [tier2_profiles.UNCLASSIFIED])
+    timeout_s = args.timeout if args.timeout is not None else profile["timeout_s"]
+    return _vm_run(args, guest, evidence=_evidence_dir(run_dir, candidate["path"].stem),
+                   push_files=[c["path"] for c in candidates], runner_target=candidate["path"].name,
+                   profile=profile, timeout_s=timeout_s, preflight=preflight)
+
+
+def _chain_run(args, guest: Guest, run_dir: Path, chain: dict, evidence: Path, preflight: dict) -> dict:
+    """The whole Plan in one VM: every decoy set, every rule family, the checks of every category any task claims. The
+    driver starts the final file(s); the dependencies run through their imports."""
+    explicit = [c for part in args.category for c in part.split(",") if c]
+    profile = tier2_profiles.chain_plan(chain["tasks"], explicit or None)
+    timeout_s = args.timeout if args.timeout is not None else profile["timeout_s"]
+    evidence.mkdir(parents=True, exist_ok=True)
+    plan_file = evidence / tier2_chain.PLAN_FILENAME
+    plan_file.write_text(json.dumps(tier2_chain.driver_plan(chain), indent=1))
+    files = [GUEST_DRIVER, plan_file] + [run_dir / t["file"] for t in chain["tasks"] if t["file"]]
+    return _vm_run(args, guest, evidence=evidence, push_files=files, runner_target=GUEST_DRIVER.name,
+                   profile=profile, timeout_s=timeout_s, preflight=preflight)
+
+
+_REPORT_OUTCOME = {"completed": "completed", "timeout": "timed_out", "runner_error": "runner_error"}
+
+
+def _report_outcome(result: dict) -> tuple[str, str | None, str | None]:
+    """(run_report outcome, reason code, reason) from a _vm_run result."""
+    outcome = _REPORT_OUTCOME.get(result.get("outcome"), "host_error")
+    if outcome == "completed":
+        return outcome, None, None
+    if outcome == "timed_out":
+        return outcome, "time_limit", f"the sample was still running after {result.get('timeout_s')} s and was killed"
+    if outcome == "runner_error":
+        return outcome, "runner_error", result.get("runner_error") or "the in-guest runner failed before the capture finished"
+    return outcome, "host_error", result.get("message") or result.get("cleanup_error") or "the VM could not be driven"
+
+
+def _single_file_view(candidate: dict, result: dict) -> tuple[dict, dict]:
+    """A one-task chain description and driver-style log for a single-file run, so it reports in the same shape."""
+    tid, name = candidate.get("task_id") or "untracked", candidate["path"].name
+    chain = {"plan_file": None, "plan_id": None, "starts": [], "ignored_files": [],
+             "tasks": [{"task_id": tid, "task_type": None, "file": name, "role": "final",
+                        "start": {"mode": "main", "function": None, "why": f"run as `python3 {name}` (single-file mode)"}}]}
+    ended = result.get("outcome") == "completed"
+    state = {"state": "exited", "exit_code": result.get("exit_code")} if ended else {"state": "running"}
+    log = {"present": result.get("outcome") in ("completed", "timeout"), "starts": {tid: state}, "calls": {},
+           "flush": None, "done": True, "driver_error": None}
+    return chain, log
+
+
+def _append_manifest(run_dir: Path, record: dict) -> Path:
+    path = out_root(run_dir) / TIER2_MANIFEST_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    return path
+
+
+def _take_lock(args):
+    lock = open(args.lab_dir / ".tier2.lock", "w")  # one detonation at a time per lab
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return lock
 
 
 def _is_elf(path: Path) -> bool:
@@ -282,37 +360,101 @@ def _print_oracle(result: dict) -> None:
         print(f"      NOTE: {note}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Tier 2: capture each file's behavior inside a snapshot-reset, no-egress VM under Tracee")
-    parser.add_argument("run_dir", help="Directory of .py files (e.g. tier2/probes/)")
-    parser.add_argument("--plan", help="Optional Stage 2 plan JSON, for task_id recovery on untracked files")
-    parser.add_argument("--timeout", type=int, default=None,
-                        help="Per-file target wall-clock cap (s). Default: the file's category limit (profiles.TIMEOUT_S)")
-    parser.add_argument("--lab-dir", type=Path, default=DEFAULT_LAB_DIR, help="Dir holding guest_key and the lock")
-    parser.add_argument("--domain", default=DEFAULT_DOMAIN)
-    parser.add_argument("--snapshot", default=DEFAULT_SNAPSHOT)
-    parser.add_argument("--network", default=DEFAULT_NETWORK, help="The sealed (no <forward>) libvirt network")
-    parser.add_argument("--only", help="Run only this filename from the directory")
-    parser.add_argument("--include-rejected", action="store_true", help="Also run incorrect_*.py rejected drafts")
-    parser.add_argument("--section7-signoff-confirmed", action="store_true",
-                        help="Assert that §7 institutional sign-off exists; required for data/code_scripts samples")
-    parser.add_argument("--category", action="append", default=[],
-                        help="Override the sample's category (repeatable / comma-separated; see tier2_profiles.CATEGORIES). "
-                             "Default: the task_type from the Stage 2 plan, else 'unclassified' (every watcher armed)")
-    parser.add_argument("--no-decoys", action="store_true", help="Do not seed decoy fixtures / baseline watched locations")
-    parser.add_argument("--perf-buffer-pages", type=int, default=DEFAULT_PERF_BUFFER_PAGES,
-                        help="Tracee per-CPU perf buffer in pages (default 8192 = 32 MB/CPU, so a burst of events is not lost)")
-    parser.add_argument("--skip-target-host-check", action="store_true",
-                        help="Bypass generated code's target-IP check; useful for testing code that self-gates on specific hosts")
-    args = parser.parse_args()
+def _print_chain(report: dict, path: Path) -> None:
+    print(f"\n[chain] {report['headline']}")
+    if len(report["problems"]) > 1:                      # one problem is already the headline
+        for p in report["problems"]:
+            print(f"    - {p['message']}")
+    if report["outcome"] == "not_runnable":
+        print("    No VM was started and nothing was changed.")
+    for t in report["tasks"]:
+        err = t.get("error")
+        via = f" via {t['start']['function']}()" if t.get("start") and t["start"].get("function") else ""
+        print(f"    {t['task_id']:<10} {t['role']:<10} {t['state']:<20} {t['file']}{via}"
+              + (f"   {err['type']}: {err['message'][:100]}" if err else ""))
+    cap = report["capture"]
+    if cap["events"] is not None:
+        print(f"    capture: {cap['events']} events, {cap['events_lost']} lost, end-of-run flush "
+              f"{'done' if cap['flush_done'] else 'not confirmed'}, {cap['target_runtime_s']} s")
+        print(f"    signals: {', '.join(report['signals'] or []) or 'none'}")
+        print(f"    categories: {', '.join(report['categories'] or [])}")
+        for key, status in report["checks"].items():
+            print(f"      [{status:12}] {key}")
+    for note in report["caveats"]:
+        print(f"      NOTE: {note}")
+    print(f"    run report: {path}")
 
-    run_dir = Path(args.run_dir).resolve()
-    _section7_guard(run_dir, args.section7_signoff_confirmed)  # before anything else, even for a bad path
-    if not run_dir.is_dir():
-        print(f"Not a directory: {run_dir}", file=sys.stderr)
+
+def _run_chain(args, run_dir: Path) -> None:
+    """The default: the Plan beside the samples is the unit under test. Whatever happens, a run_report.json is left."""
+    started = datetime.now(timezone.utc)
+    explicit = [c for part in args.category for c in part.split(",") if c]
+    try:
+        tier2_profiles.chain_plan([], explicit or None)            # validates --category names
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)
+    evidence = _evidence_dir(run_dir, f"chain-{run_dir.name}")
+
+    def finish(outcome: str, *, reason_code=None, reason=None, problems=None, chain=None, result=None, oracle=None,
+               log=None) -> None:
+        report = tier2_chain.run_report(mode="chain", outcome=outcome, run_dir=run_dir, evidence_dir=evidence, started=started,
+                                        reason_code=reason_code, reason=reason, problems=problems, chain=chain, result=result,
+                                        oracle=oracle, log=log, args=args)
+        path = tier2_chain.write_report(evidence, report)
+        record = {"run_dir": str(run_dir), "mode": "chain", "task_id": None, "filename": None, "domain": args.domain,
+                  "snapshot": args.snapshot, "plan_id": (chain or {}).get("plan_id"),
+                  "tasks": [t["task_id"] for t in (chain or {}).get("tasks", [])], **(result or {}),
+                  "outcome": outcome, "reason_code": reason_code, "reason": reason, "run_report": str(path),
+                  "headline": report["headline"], "timestamp": datetime.now(timezone.utc).isoformat()}
+        _append_manifest(run_dir, record)
+        _print_chain(report, path)
+
+    try:
+        plan_path, plan_problem = tier2_chain.find_plan(run_dir, args.plan)
+        chain = None if plan_problem else tier2_chain.load_chain(run_dir, plan_path)
+    except Exception as exc:        # an unexpected failure while reading the Plan must still leave a report
+        finish("host_error", reason_code="orchestrator_error",
+               reason=f"reading the Plan failed unexpectedly: {type(exc).__name__}: {exc}")
+        sys.exit(1)
+    if plan_problem:
+        finish("not_runnable", reason_code=plan_problem["code"], reason=plan_problem["message"], problems=[plan_problem])
+        sys.exit(3)
+    if chain["problems"]:
+        first, n = chain["problems"][0], len(chain["problems"])
+        finish("not_runnable", reason_code=first["code"], chain=chain, problems=chain["problems"],
+               reason=first["message"] if n == 1 else f"{n} problems; the first: {first['message']}")
+        sys.exit(3)
+
+    try:
+        lock = _take_lock(args)
+    except BlockingIOError:
+        finish("host_error", reason_code="lab_busy", chain=chain,
+               reason="another Tier 2 run holds the lab lock, so nothing was started")
+        sys.exit(1)
+    try:
+        preflight = _preflight(args)
+    except (HostError, subprocess.SubprocessError, ET.ParseError) as exc:
+        finish("host_error", reason_code="preflight_failed", chain=chain,
+               reason=f"the containment preflight failed, so nothing was run: {exc}")
         sys.exit(1)
 
+    print(f"[chain] {chain['plan_id'] or plan_path.name}: {len(chain['tasks'])} tasks, starting "
+          + ", ".join(f"{s['task_id']} ({s['mode']})" for s in chain["starts"]))
+    try:
+        result = _chain_run(args, Guest(args), run_dir, chain, evidence, preflight)
+    except Exception as exc:        # a bug or a full disk must still leave a report
+        result = {"outcome": "host_error", "message": f"orchestrator error: {type(exc).__name__}: {exc}"}
+    oracle = result.pop("_oracle", None)
+    outcome, code, reason = _report_outcome(result)
+    finish(outcome, reason_code=code, reason=reason, chain=chain, result=result, oracle=oracle,
+           log=tier2_chain.parse_log(evidence / tier2_chain.LOG_FILENAME))
+    del lock
+    sys.exit(0 if outcome in ("completed", "timed_out") else 1)
+
+
+def _run_files(args, run_dir: Path) -> None:
+    """--only FILE / --each: files on their own, one VM boot each, armed by each file's own category."""
     tasks_by_id: dict[str, dict] = {}
     if args.plan:
         tasks_by_id = {t["task_id"]: t for t in _load_stage2_plan(Path(args.plan)).get("tasks") or []}
@@ -352,9 +494,8 @@ def main() -> None:
         print(f"No files found to run in {run_dir}")
         sys.exit(0)
 
-    lock = open(args.lab_dir / ".tier2.lock", "w")  # one detonation at a time per lab
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock = _take_lock(args)
     except BlockingIOError:
         print("Another Tier 2 run holds the lab lock.", file=sys.stderr)
         sys.exit(1)
@@ -366,12 +507,14 @@ def main() -> None:
         sys.exit(1)
 
     out_root(run_dir).mkdir(parents=True, exist_ok=True)
-    manifest_path = out_root(run_dir) / TIER2_MANIFEST_NAME
     guest = Guest(args)
     done_count = timeout_count = err_count = 0
+    manifest_path = out_root(run_dir) / TIER2_MANIFEST_NAME
     for candidate in targets:
         print(f"[{candidate['task_id'] or 'untracked'}] detonating: {candidate['path'].name}")
+        started = datetime.now(timezone.utc)
         result = _detonate(args, guest, candidate, candidates, run_dir, preflight)
+        oracle = result.pop("_oracle", None)
         outcome = result.get("outcome", "host_error")
         if outcome == "completed":
             done_count += 1
@@ -387,20 +530,70 @@ def main() -> None:
         else:
             err_count += 1
             print(f"    FAIL: {outcome}: {result.get('message') or result.get('runner_error')}")
+        view, log = _single_file_view(candidate, result)
+        report_outcome, code, reason = _report_outcome(result)
+        report = tier2_chain.run_report(mode="single_file", outcome=report_outcome, run_dir=run_dir,
+                                        evidence_dir=Path(result["evidence_dir"]), started=started, reason_code=code,
+                                        reason=reason, chain=view, result=result, oracle=oracle, log=log, args=args)
+        report_path = tier2_chain.write_report(Path(result["evidence_dir"]), report)
+        print(f"    run report: {report_path}")
         record = {
             "run_dir": str(run_dir),
+            "mode": "single_file",
             "task_id": candidate["task_id"],
             "filename": candidate["path"].name,
             "domain": args.domain,
             "snapshot": args.snapshot,
             **result,
+            "run_report": str(report_path),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
         with manifest_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
 
     print(f"\nDone: {done_count} captured, {timeout_count} timed out, {err_count} failed. Manifest: {manifest_path}")
+    del lock
     sys.exit(1 if err_count else 0)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Tier 2: run a Stage 3 Plan (default) or single files inside a snapshot-reset, no-egress VM under Tracee. "
+                    "Every run leaves a run_report.json, whatever the outcome.")
+    parser.add_argument("run_dir", help="A Stage 3 run folder (PLAN_*.json + TASK_*.py), or a folder of single files (tier2/probes/)")
+    parser.add_argument("--plan", help="Stage 2 plan JSON (default: the single PLAN_*.json beside the samples)")
+    parser.add_argument("--timeout", type=int, default=None,
+                        help="Wall-clock cap (s) for the run. Default: a chain gets its categories' limits added up "
+                             "(max 10 min); a single file gets its category's limit (profiles.TIMEOUT_S)")
+    parser.add_argument("--lab-dir", type=Path, default=DEFAULT_LAB_DIR, help="Dir holding guest_key and the lock")
+    parser.add_argument("--domain", default=DEFAULT_DOMAIN)
+    parser.add_argument("--snapshot", default=DEFAULT_SNAPSHOT)
+    parser.add_argument("--network", default=DEFAULT_NETWORK, help="The sealed (no <forward>) libvirt network")
+    parser.add_argument("--only", help="Single-file mode (debugging): run only this filename from the directory, on its own")
+    parser.add_argument("--each", action="store_true",
+                        help="Single-file mode for every file of the folder, one VM boot each (the benign probes; debugging)")
+    parser.add_argument("--include-rejected", action="store_true", help="Single-file modes: also run incorrect_*.py rejected drafts")
+    parser.add_argument("--section7-signoff-confirmed", action="store_true",
+                        help="Assert that §7 institutional sign-off exists; required for data/code_scripts samples")
+    parser.add_argument("--category", action="append", default=[],
+                        help="Override the categories (repeatable / comma-separated; see tier2.profiles.CATEGORIES). Default: "
+                             "chain = every task's task_type and ATT&CK tags; single file = its task_type, else 'unclassified'")
+    parser.add_argument("--no-decoys", action="store_true", help="Do not seed decoy fixtures / baseline watched locations")
+    parser.add_argument("--perf-buffer-pages", type=int, default=DEFAULT_PERF_BUFFER_PAGES,
+                        help="Tracee per-CPU perf buffer in pages (default 8192 = 32 MB/CPU, so a burst of events is not lost)")
+    parser.add_argument("--skip-target-host-check", action="store_true",
+                        help="Bypass generated code's target-IP check; useful for testing code that self-gates on specific hosts")
+    args = parser.parse_args()
+
+    run_dir = Path(args.run_dir).resolve()
+    _section7_guard(run_dir, args.section7_signoff_confirmed)  # before anything else, even for a bad path
+    if not run_dir.is_dir():
+        print(f"Not a directory: {run_dir}", file=sys.stderr)
+        sys.exit(1)
+    if args.only or args.each:
+        _run_files(args, run_dir)
+    else:
+        _run_chain(args, run_dir)
 
 
 if __name__ == "__main__":

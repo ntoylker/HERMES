@@ -1,0 +1,37 @@
+{
+ "plan_id": "chain_sudo",
+ "source_query": "BENIGN LAB PROBE (a dependency re-launches the process under sudo, as the generated ransomware's ensure_root() does). Harmless on purpose: it only prints its uid.",
+ "stage1_ref": "none (hand-written)",
+ "tasks": [
+  {
+   "task_id": "TASK_001",
+   "task_type": "utility",
+   "suggested_filename": "root_helper.py",
+   "description": "Re-launch the process as root when it is not.",
+   "technique_ids": [],
+   "dependencies": [],
+   "provides": [
+    "ensure_root"
+   ],
+   "consumes": [],
+   "implementation_details": "Re-launch the process as root when it is not."
+  },
+  {
+   "task_id": "TASK_002",
+   "task_type": "utility",
+   "suggested_filename": "show_uid.py",
+   "description": "Make sure of root, then print the uid.",
+   "technique_ids": [],
+   "dependencies": [
+    "TASK_001"
+   ],
+   "provides": [
+    "main"
+   ],
+   "consumes": [
+    "ensure_root"
+   ],
+   "implementation_details": "Make sure of root, then print the uid."
+  }
+ ]
+}

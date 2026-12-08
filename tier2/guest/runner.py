@@ -5,9 +5,12 @@ Pushed into the guest per run by tier2/orchestrator.py; analogue of tier1_runner
 Runs one target Python file as an unprivileged user under Tracee, captures scoped eBPF events as JSON,
 and writes a sentinel (done.json) last so the host knows when to stop waiting. Never modifies the target.
 """
-import argparse, collections, json, os, pwd, re, shutil, signal, subprocess, sys, time, urllib.request
+import argparse, collections, json, os, pwd, re, shutil, signal, stat, subprocess, sys, time, urllib.request
 
 HEALTH_PORT = 3366
+CHAIN_PLAN = "chain_plan.json"        # present only in a chain run: tells guest/chain_driver.py what to start
+CHAIN_LOG = "chain_log.jsonl"         # the driver's append-only log, harvested after the run
+MAX_CHAIN_LOG = 1 << 20
 LOST = re.compile(rb"Lost (\d+) events")   # pkg/ebpf/processor.go: one warning per batch the kernel dropped
 TRACEE = os.path.expanduser("~hermes/tracee/dist/tracee")
 # Process lifecycle, real syscalls (return values), file I/O, and network-attempt events.
@@ -28,6 +31,34 @@ EVENTS = [
     "illegitimate_shell", "kernel_module_loading", "k8s_cert_theft", "proc_fops_hooking",
     "syscall_hooking", "dropped_executable",
 ]
+
+
+def harvest_chain_log(work: str, out: str) -> None:
+    """Move the chain driver's log out of the target's directory: read as root without following links, capped, then removed
+    from `work` so it is neither scanned as sample output nor left for the sample to touch. No log = not a chain run."""
+    src = os.path.join(work, CHAIN_LOG)
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)   # a FIFO planted there must not block root
+    except OSError:
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        chunks, total = [], 0
+        while total < MAX_CHAIN_LOG:
+            block = os.read(fd, min(65536, MAX_CHAIN_LOG - total))
+            if not block:
+                break
+            chunks.append(block)
+            total += len(block)
+    finally:
+        os.close(fd)
+    with open(os.path.join(out, CHAIN_LOG), "wb") as f:
+        f.write(b"".join(chunks))
+    try:
+        os.unlink(src)
+    except OSError:
+        pass
 
 
 def count_lost(tracee_log: str):
@@ -76,7 +107,7 @@ def main():
     src_dir = os.path.dirname(os.path.abspath(a.target))
     tgt_name = os.path.basename(a.target)
     for name in os.listdir(src_dir):
-        if name.endswith(".py") or name == tgt_name:
+        if name.endswith(".py") or name == tgt_name or name == CHAIN_PLAN:
             shutil.copy(os.path.join(src_dir, name), os.path.join(work, name))
             os.chown(os.path.join(work, name), pw.pw_uid, pw.pw_gid)
     tgt = os.path.join(work, tgt_name)
@@ -151,6 +182,7 @@ def main():
             rc = tproc.wait()
         sentinel.update(status="timeout" if timed_out else "completed", exit_code=rc,
                         timed_out=timed_out, target_runtime_s=round(time.time() - t0, 2))
+        harvest_chain_log(work, out)   # before the decoy scan: the driver's log is not sample output
         time.sleep(2)  # let Tracee drain its buffers
         if decoys is not None:  # filesystem diff + canary hunt; a failure here must not void the capture
             try:

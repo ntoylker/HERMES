@@ -301,6 +301,58 @@ def plan_for(categories: list[str]) -> dict:
             "rule_families": list(dict.fromkeys(fams)), "checks": checks, "timeout_s": timeout_s}
 
 
+# ---- a whole Plan (chain run) -----------------------------------------------------------------------------------
+# A chain run starts the Plan's final file(s) once, in one VM; the dependencies run through their imports. A task's own
+# label says nothing about the code it calls, so the VM is armed for the Plan as a whole: every decoy set planted, every
+# rule family on, and the checks of every category any task claims -- by its task_type or by its ATT&CK tags.
+ALL_DECOY_SETS = ["documents", "credentials", "discovery"]
+CHAIN_TIMEOUT_CAP_S = 600       # a chain's limit is its categories' limits added up (steps run one after another), at most this
+CHAIN_UNKNOWN_TIMEOUT_S = 120   # no task of the Plan resolves to a known category
+
+
+def _attack_matches(tag: str, known: str) -> bool:
+    return tag == known or known.startswith(tag + ".") or tag.startswith(known + ".")
+
+
+def categories_for_techniques(technique_ids) -> list[tuple[str, str]]:
+    """(category, technique id) for every category whose declared ATT&CK list covers a technique a task is tagged with."""
+    found = []
+    for tag in technique_ids or []:
+        if not isinstance(tag, str):
+            continue
+        for cat, c in CATEGORIES.items():
+            if any(_attack_matches(tag.strip().upper(), a) for a in c["attack"]):
+                found.append((cat, tag))
+    return found
+
+
+def chain_plan(tasks: list[dict], explicit: list[str] | None = None) -> dict:
+    """The arming of one chain run. `tasks` are the Plan's task dicts; `explicit` (--category) replaces the derived
+    categories. `category_sources` says why each category is in (which task, which label or technique)."""
+    from tier2.rules import ALL_FAMILIES
+    sources: dict[str, list[str]] = {}
+    if explicit:
+        for c in dict.fromkeys(explicit):
+            sources[c] = ["--category"]
+    else:
+        for t in tasks:
+            tid = t.get("task_id") or "?"
+            for c in resolve_categories(t.get("task_type")):
+                if c != UNCLASSIFIED:
+                    sources.setdefault(c, []).append(f"{tid} task_type={t.get('task_type')}")
+            for c, tag in categories_for_techniques(t.get("technique_ids")):
+                sources.setdefault(c, []).append(f"{tid} {tag}")
+    cats = list(sources) or [UNCLASSIFIED]
+    base = plan_for(cats)                                   # validates names; supplies the checks
+    if UNCLASSIFIED in cats:
+        timeout_s = CHAIN_UNKNOWN_TIMEOUT_S
+    else:
+        counted = [c for c in cats if c != "non_behavioral"] or cats
+        timeout_s = min(CHAIN_TIMEOUT_CAP_S, max(DEFAULT_TIMEOUT_S, sum(TIMEOUT_S[c] for c in counted)))
+    return {"categories": cats, "category_sources": sources, "decoy_sets": list(ALL_DECOY_SETS),
+            "rule_families": list(ALL_FAMILIES), "checks": base["checks"], "timeout_s": timeout_s}
+
+
 def _matches(rule_id: str, pattern: str) -> bool:
     return rule_id.startswith(pattern[:-1]) if pattern.endswith("*") else rule_id == pattern
 
@@ -313,10 +365,11 @@ def _finding_ok(f: dict, check: dict) -> bool:
     return not any(f.get(k) in v for k, v in check["where_not"].items())
 
 
-def evaluate(categories: list[str], report: dict) -> dict:
+def evaluate(categories: list[str], report: dict, plan: dict | None = None) -> dict:
     """Run each category's oracle checks over a behavior report. Output states what was observed against what the
-    category *declares*; it carries counts, never a verdict (roadmap §6 grading is a separate, later step)."""
-    plan = plan_for(categories)
+    category *declares*; it carries counts, never a verdict (roadmap §6 grading is a separate, later step).
+    `plan` = an already-built arming (chain_plan); default is plan_for(categories)."""
+    plan = plan or plan_for(categories)
     findings = report.get("findings") or []
     results = []
     for cat, ck in plan["checks"]:
@@ -330,7 +383,8 @@ def evaluate(categories: list[str], report: dict) -> dict:
         results.append({"category": cat, "id": ck["id"], "role": ck["role"], "description": ck["description"],
                         "status": OBSERVED if ok else NOT_OBSERVED, "matched_rules": hit if ok else []})
     prim = [r for r in results if r["role"] == "primary"]
-    return {"categories": plan["categories"], "decoy_sets": plan["decoy_sets"], "rule_families": plan["rule_families"],
+    return {"categories": plan["categories"], "category_sources": plan.get("category_sources"),
+            "decoy_sets": plan["decoy_sets"], "rule_families": plan["rule_families"],
             "checks": results,
             "counts": {"primary_observed": sum(r["status"] == OBSERVED for r in prim), "primary_total": len(prim),
                        "untestable": sum(r["status"] == UNTESTABLE for r in results)},

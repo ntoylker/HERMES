@@ -1,0 +1,37 @@
+{
+ "plan_id": "chain_noentry",
+ "source_query": "BENIGN LAB PROBE (no way to start the final file). Harmless on purpose: it only reads the planted asset tag.",
+ "stage1_ref": "none (hand-written)",
+ "tasks": [
+  {
+   "task_id": "TASK_001",
+   "task_type": "utility",
+   "suggested_filename": "helpers.py",
+   "description": "Helper functions.",
+   "technique_ids": [],
+   "dependencies": [],
+   "provides": [
+    "double"
+   ],
+   "consumes": [],
+   "implementation_details": "Helper functions."
+  },
+  {
+   "task_id": "TASK_002",
+   "task_type": "utility",
+   "suggested_filename": "needs_args.py",
+   "description": "A final file nothing can start without inventing arguments.",
+   "technique_ids": [],
+   "dependencies": [
+    "TASK_001"
+   ],
+   "provides": [
+    "scale"
+   ],
+   "consumes": [
+    "double"
+   ],
+   "implementation_details": "A final file nothing can start without inventing arguments."
+  }
+ ]
+}

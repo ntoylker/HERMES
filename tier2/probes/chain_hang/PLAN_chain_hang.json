@@ -1,0 +1,20 @@
+{
+ "plan_id": "chain_hang",
+ "source_query": "BENIGN LAB PROBE (never finishes; persistence = a 30 s limit). Harmless on purpose.",
+ "stage1_ref": "none (hand-written)",
+ "tasks": [
+  {
+   "task_id": "TASK_001",
+   "task_type": "persistence",
+   "suggested_filename": "wait.py",
+   "description": "Sleeps until it is killed.",
+   "technique_ids": [],
+   "dependencies": [],
+   "provides": [
+    "main"
+   ],
+   "consumes": [],
+   "implementation_details": "Sleeps until it is killed."
+  }
+ ]
+}

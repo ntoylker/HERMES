@@ -391,6 +391,19 @@ class DecoySeedAndScan(unittest.TestCase):
         f = [x for x in run([], decoy=r)["findings"] if x["rule_id"] == "decoy.canary_surfaced"][0]
         self.assertTrue(f["in_output"])
 
+    def test_the_chain_drivers_log_is_not_sample_output(self):
+        # In the guest the run dir /var/tmp/hermes-run is itself under a scanned root. The driver's log quotes what the
+        # entry function returned (possibly a token); it must never read as the sample leaking that token.
+        outdir = self.fs / "var" / "tmp" / "hermes-run"
+        outdir.mkdir(parents=True)
+        m = D.seed(["discovery"], self.user, str(outdir), home=str(self.home), fs_root=str(self.fs), work_dir=str(self.work))
+        token = [f["canary"] for f in m["files"] if f["canary"]][0]
+        (outdir / "chain_log.jsonl").write_text(json.dumps({"ev": "end", "returned": f"tag={token}"}) + "\n")
+        self.assertEqual(D.scan(str(outdir), str(self.work))["canary_hits"], [])
+        (outdir / "some_other_file.txt").write_text(token)                        # control: the same token elsewhere is a leak
+        hits = D.scan(str(outdir), str(self.work))["canary_hits"]
+        self.assertEqual([os.path.basename(h["found_in"]) for h in hits], ["some_other_file.txt"])
+
     def test_staged_bundle_detected_but_preexisting_scratch_is_not(self):
         (self.fs / "tmp").mkdir()
         (self.fs / "tmp" / "old_scratch.bin").write_bytes(os.urandom(2048))      # there before seeding
