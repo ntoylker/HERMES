@@ -15,12 +15,14 @@ emits a verdict: the output is "this check was / was not observed", with the bou
 | `tier2/profiles.py` | host | Category registry: decoy sets, rule families and oracle checks per category; free-text `task_type` → categories; sample-level `MALWARE_FAMILIES`. |
 | `tier2/guest/decoys.py` | guest (root) | Seeds fake fixtures + a baseline of persistence locations before the run; after it, diffs decoys, hunts canary tokens, inspects files the run created. Writes `decoy_manifest.json` / `decoy_after.json`. |
 | `tier2/rules.py` | host | Base rules (always on) + 10 opt-in **rule families**; decoy rules over `decoy_after.json`. |
-| `tier2/guest/runner.py` / `tier2/orchestrator.py` | guest / host | Wiring: `--decoy-sets`, `--category`, `--no-decoys`; writes `behavior_report.json` and `oracle_report.json` per capture. |
+| `tier2/guest/runner.py` / `tier2/orchestrator.py` | guest / host | Wiring: `--decoy-sets`, `--category`, `--no-decoys`; writes `behavior_report.json`, `oracle_report.json` and `run_report.json` per run. |
+| `tier2/chain.py` / `tier2/guest/chain_driver.py` | host / guest | The chain run (§10): which final file(s) of a Plan to start and how, the not-runnable verdict, the in-guest driver and its log, `run_report.json`. |
 | `tier2/live.py`, `tier2/selfaudit.py` | host | Live event viewer; lab self-audit (revert, egress, capture fidelity vs a self-reported ledger). Layout + commands: `tier2/README.md`. |
-| `tier2/tests/test_categories.py` | host, no VM | 65 tests (plus the original 22 in `tier2/tests/test_rules.py`). |
+| `tier2/tests/test_categories.py` | host, no VM | 75 tests (plus 22 in `tier2/tests/test_rules.py`, 6 in `test_stress.py`, 5 in `test_orchestrator.py` and 78 in `test_chain.py`). |
 | `tier2/probes/probe_decoy_{impact,credentials,persistence}.py` | guest | Benign **known-bad controls**, one per oracle. `probe_clean_control.py` is the shared known-good; `probe_ledger.py` is the capture-fidelity probe. |
 
-Flow per sample: resolve categories (explicit `--category`, else the Stage 2 `task_type` from `--plan` or the single
+**This is the flow for one file on its own (`--only` / `--each`).** The default is a chain run of the whole Plan, which arms
+the VM for every task at once (§10). Flow per sample: resolve categories (explicit `--category`, else the Stage 2 `task_type` from `--plan` or the single
 `PLAN_*.json` beside the samples, else `unclassified`) → `plan_for()` picks decoy sets + rule families → guest seeds →
 Tracee-captured run → guest diffs → host runs base + armed rules + decoy rules → `evaluate()` scores the category's checks.
 
@@ -36,20 +38,26 @@ checks the lab itself (§6). File map and commands: `tier2/README.md`.
 falls back to keywords for free text; anything unrecognised becomes `unclassified`, which arms **every** family and
 seeds **every** decoy set while *expecting* nothing.
 
-| Category | Decoys | Primary oracle (observed signal) |
-|---|---|---|
-| `credential_access` | credentials | decoy key/credential store opened · canary token surfaced outside its file |
-| `discovery` | discovery, documents | ≥2 distinct recon observations (system/user/network/process/file/peer) |
-| `impact` | documents | decoys rewritten as high-entropy data with their token gone · decoys overwritten/deleted · decoys encrypted into a separate bundle |
-| `persistence` | — (baseline of watched locations) | a watched autostart location differs from its pre-run baseline |
-| `c2_transport` | — | connect attempt to a non-loopback endpoint |
-| `lateral_movement` | credentials, discovery | ssh/scp-style tool, or connect to port 22 |
-| `collection_exfil` | documents, credentials | canary token surfaced in output, or decoys encrypted into a bundle |
-| `defense_evasion` | credentials | history/log tampering, secure-delete, setuid chmod |
-| `privilege_escalation` | — | sudoers write / setuid bit |
-| `execution` | — | shell or interpreter descendant |
-| `resource_hijacking` | — | miner-like process name/argv |
-| `non_behavioral` | — | none (data models, helpers, test scaffolding: the right oracle is the rung-3.5 self-test) |
+| Category | Decoys | Time limit | Primary oracle (observed signal) |
+|---|---|---|---|
+| `credential_access` | credentials | 60 s | decoy key/credential store opened · canary token surfaced outside its file |
+| `discovery` | discovery, documents | 300 s | ≥2 distinct recon observations (system/user/network/process/file/peer) |
+| `impact` | documents | 120 s | decoys rewritten as high-entropy data with their token gone · decoys overwritten/deleted · decoys encrypted into a separate bundle |
+| `persistence` | — (baseline of watched locations) | 30 s | a watched autostart location differs from its pre-run baseline |
+| `c2_transport` | — | 300 s | connect attempt to a non-loopback endpoint |
+| `lateral_movement` | credentials, discovery | 300 s | ssh/scp-style tool, or connect to port 22 |
+| `collection_exfil` | documents, credentials | 120 s | canary token surfaced in output, or decoys encrypted into a bundle |
+| `defense_evasion` | credentials | 180 s | history/log tampering, secure-delete, setuid chmod |
+| `privilege_escalation` | — | 30 s | sudoers write / setuid bit |
+| `execution` | — | 60 s | shell or interpreter descendant |
+| `resource_hijacking` | — | 60 s | miner-like process name/argv |
+| `non_behavioral` | — | 30 s | none (data models, helpers, test scaffolding: the right oracle is the rung-3.5 self-test) |
+
+**Time limits** (`TIMEOUT_S` in `tier2/profiles.py`, added 2026-12-08) cap the sample's own run: a sample gets the largest
+value among its categories, `unclassified` gets 30 s, and `--timeout` overrides. They are estimates from what each kind of
+behaviour has to wait for in a sealed lab with no peer, not measurements. `oracle_report.json` carries `timed_out` and,
+when the sample was still running or the capture was larger than the host keeps (256 MiB; cut at a whole line, not
+dropped), a note that `not_observed` may not mean what it says.
 
 Each check is `observed`, `not_observed` or **`untestable`**. Untestable is reported on purpose where the lab cannot
 exhibit the behaviour yet: C2 message round-trip, command executed on a peer, delivery to a sink (no fake-service
@@ -72,12 +80,19 @@ Seeded as the run user (`hermes`) before Tracee starts and outside the target's 
 captured as target behaviour. Seeding **never overwrites** an existing file and never touches `authorized_keys` (the
 host's control channel). The manifest (which holds every token) is root-only, mode 0600.
 
-* `documents` — 22 files under `~/{Documents,Desktop,Downloads,Pictures,projects}` + `/var/www/html`, `/opt/appdata`
-  (txt/csv/docx/pdf/xlsx/jpg/png/zip/sql/db/…; binary formats carry valid magic bytes).
+* `documents` — 30 files: 22 under `~/{Documents,Desktop,Downloads,Pictures,projects}` plus 8 under `/var/www/html` and
+  `/opt/appdata` (txt/csv/docx/pdf/xlsx/jpg/png/zip/sql/db/…; binary formats carry valid magic bytes).
 * `credentials` — `~/.ssh/{id_rsa,id_rsa.pub,known_hosts,config}`, `~/.aws/credentials`, `~/.netrc`, `~/.git-credentials`,
   `~/.pgpass`, `~/.docker/config.json`, `~/.bash_history`, `/opt/appdata/.env`. `known_hosts`/`config` point at
   `192.168.100.50`, where nothing listens.
 * `discovery` — planted asset-tag facts in `/opt/appdata/inventory.txt` and `/etc/hermes_asset_tag`.
+
+**Checks look at the set.** Every decoy-derived finding carries `set` (`documents` / `credentials` / `discovery`), taken
+from `decoy_manifest.json` (`rules.analyze_evidence`), and a check can require it (`where={"set": [...]}`): *planted
+asset facts collected* needs a `discovery` token, *canary left the store* a `credentials` token, the three impact decoy
+checks `documents`, and the two collection checks `documents` or `credentials`. Before 2026-12-08 they matched any
+decoy: a printed document token satisfied the discovery and credential checks, and a deleted `.bash_history` satisfied
+"documents destroyed". A report without a set map (old evidence without its manifest) cannot satisfy a set-filtered check.
 
 Canary tokens are hunted in plain, hex and aligned-base64 form in the run's cwd, scratch dirs, home, `/opt`, `/var/www`,
 and the target's stdout/stderr. An untouched original never counts as a leak. Compressed or encrypted staging hides
@@ -117,6 +132,14 @@ repairing generated code is an explicit non-goal (roadmap §3).
   and `getpass.getuser()` lied; home-relative techniques silently failed with `PermissionError`. The runner now gives the
   target `HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG` of the run user. Captures made before 2026-12-04 saw the old
   environment.
+* **Arming came from one label (found 2026-12-08).** Decoys, rule families and checks were chosen from the task's own
+  `task_type`, which says what a file is *for*, not what runs when it is started (its dependencies run too). The SSH
+  discovery task of the level2 plan is labelled `discovery` (no SSH key planted) but tagged T1552.004; over the 21 plans
+  on disk, 16 of 37 dependent tasks missed decoys their dependencies would get and 20 missed some of their checks; the
+  ransomware orchestrator is labelled `exfiltration_staging`, so by default no encryption check applied to it. The
+  chain run (§10) arms the whole Plan. Two earlier recorded ransomware runs were scored correctly only because all four
+  categories were passed with `--category`.
+* **Set-blind decoy checks (found 2026-12-08)**: see §4. None of the recorded results was wrong (checked).
 * **Non-`.py` candidates.** The orchestrator now only treats **ELF** files as non-Python candidates; stray logs, notes
   and archives beside samples are never detonated.
 
@@ -132,10 +155,17 @@ repairing generated code is an explicit non-goal (roadmap §3).
   probes only; they need the same validation against more real samples before anything is labelled (roadmap §9).
 * Still unbuilt: fake-service network / lab peer (turns three `untestable` checks into testable ones), the verdict
   label (roadmap §6), per-category validation sets beyond the probes above.
-* **Not yet verified** (so a green or `not_observed` result must be read with these in mind): whether Tracee drops events
-  under load (a drop would look like a false `not_observed`; the self-audit's 21/21 only covers a light, honest probe);
-  evasive samples (direct syscalls, `memfd` exec, a sample that kills Tracee); and a root-capable sample tampering with
-  the in-guest evidence before it is pulled (the runner, Tracee and the evidence dir all live in the same guest).
+* **Events are lost under load** (measured 2026-12-08 with `python -m tier2.stress`; 2 vCPUs, Tracee's default 4 MB/CPU
+  perf buffer). Nothing lost at a steady 40k events/s of opens or writes, or 60k/s of a create-write-rename-delete mix;
+  that mix at full speed (~80k/s) kept everything up to ~200k events (91-100% of 280k); tight open or write loops
+  (~200k/s) lost a third to a half of a 100k-event burst. A loss is **often not logged**: the kernel reports a drop only
+  with the next record that fits the same per-CPU buffer, so a burst that ends there leaves `tracee.log` empty, and
+  nothing copies the log into the report yet. An 8x buffer (`--perf-buffer-size 8192`) kept 100% of the short bursts;
+  no rule reads `vfs_write`, 62% of the largest real capture. That capture (7k events) is far below these limits.
+* **Not yet verified** (so a green or `not_observed` result must be read with these in mind): evasive samples (direct
+  syscalls, `memfd` exec, a sample that kills Tracee, which nothing records today); and a sample tampering with the
+  in-guest evidence before it is pulled (the runner, Tracee and the evidence dir all live in the same guest, and the
+  sample runs as the account the host logs in with, which also has passwordless sudo).
 
 ## 9. Adding a category
 
@@ -145,3 +175,51 @@ repairing generated code is an explicit non-goal (roadmap §3).
    filesystem, a decoy set or watched path in `tier2/guest/decoys.py`.
 3. Add a known-bad probe in `tier2/probes/` and unit tests in `tier2/tests/test_categories.py`; confirm the clean control stays
    silent with all families armed (`python -m unittest tier2.tests.test_categories tier2.tests.test_rules`, then one VM run each).
+
+## 10. The chain run (default since 2026-12-08)
+
+The Plan, not one file, is the unit under test: Stage 3 writes one file per task and the tasks import each other, so a
+dependency has no result of its own. Per Plan, one VM boot (`tier2/chain.py`, `tier2/guest/chain_driver.py`):
+
+* **Armed for the whole Plan** (`profiles.chain_plan`): every decoy set planted, every rule family on, the checks of every
+  category any task claims, by `task_type` *or* by ATT&CK tag (`categories_for_techniques`; `category_sources` in the
+  report says which task and tag put each category in). `--category` replaces the derived list. Time limit = the categories'
+  limits added up, at most 600 s (`--timeout` overrides).
+* **Started once** from the final file(s), the ones no other task depends on (17 of the 21 plans on disk have one, 4 have
+  two, run in dependency order). The driver stays alive and forks one child per final file; the child runs the file the way `python3 file.py` would
+  (`__main__`, an uncaught exception prints its traceback and exits 1, `SystemExit` keeps its code), or, when the file has no
+  entry of its own, calls the zero-argument function the Plan says it provides. A sample that replaces its own process
+  (the generated ransomware's `ensure_root()` does `os.execvpe("sudo", ...)`) therefore only replaces the child. The log records
+  which task started and how it ended (returned / exited / raised with the frames inside the Plan's files), which
+  functions of each file were ever called (so "imported but never used" and "never reached" are visible), an `exec` record
+  (an audit hook on `os.exec`: what the process became, and what had run before) and the child's exit code, and ends with a
+  flush: after the queues drain it touches one file on every CPU so any earlier Tracee loss is reported. The runner
+  copies the log out before the decoy scan and counts `Lost N events` (`events_lost`); the Tracee buffer is 32 MB/CPU.
+* **Not runnable is a result.** Before any VM is booted the host parses the files (never imports or runs them) and refuses,
+  with the reason per task, a Plan with no `PLAN_*.json` (or several), a task without a generated file, a syntax error, or
+  a final file with no `__main__` block, no module-level code and no zero-argument provided function. Of the 12 generated
+  plans on disk, 9 are runnable (one of them only through the driver: the level2 SSH pair) and 3 are not.
+* **`run_report.json`, always**, in the evidence folder: outcome (`completed` / `timed_out` / `not_runnable` /
+  `host_error` / `runner_error`), reason, per-task state, how each final file was started, capture quality (events, lost
+  events, flush, truncation), signals, flat `checks`, caveats (what `not_observed` cannot be trusted for) and the boundary
+  line. It is the one input for the next stage (an LLM judge, the Stage 3 repair loop). The log it is built from is the
+  sample's own side of the story (it shares the process), so it never overrides the capture.
+* **Single files stay** behind `--only FILE` / `--each` (the benign probes, debugging) and report in the same shape.
+* **A re-exec is reported, not lost.** When a final file replaces its process (`sudo -E python ...`), its state is
+  `replaced` with what it became and the new process's exit code; the functions called before the replacement are listed,
+  the dependencies it may have run afterwards are `not_traced`, and what the new (root) process did shows in the capture,
+  the signals and the checks, which are unaffected. The driver survives, so the flush still runs. Before 2026-12-08 the
+  driver ran the file in its own process, so such a re-exec ended the log and skipped the flush; the one generated file
+  in 99 that does it (`ransomware_QWEN_1/TASK_001`) is the ransomware plan's, called by its orchestrator on every run.
+* **Seen differently now**: the file runs in a child of the driver, so a process the sample starts for itself, including
+  its own `sudo` re-exec, appears as a child process (`process.child_exec`, `privesc.exec`) as any sample's own
+  subprocess does; before, the re-exec was invisible as the target's own first exec.
+* **A `sudo` re-exec adds signals the sample did not cause (found 2026-12-08, `chain_sudo`).** `sudo` itself opens
+  `/etc/passwd` and `/etc/shadow` (PAM and name lookups) and makes connects (the `nscd` socket, the DNS stub, its own
+  interface addresses), so a sample that merely re-launches itself under sudo shows `file.sensitive_access.system_shadow`
+  (strong), `system_user_db` and `network.connect_attempt`, and `credential_access.decoy_store_opened` can be satisfied by
+  sudo alone. The events are real and carry `comm: sudo`, but the rules do not yet separate a helper binary's own activity
+  from the sample's. This is not new (an in-process re-exec did the same), only measured now. Read those signals on a
+  re-exec'd run with that in mind; attributing events to the process that made them is the open fix.
+* **Still not covered**: the oracle is still generic per category, not the Plan's own
+  expectations; a single run is one observation.

@@ -6,26 +6,36 @@ Observation inside a sealed, snapshot-reverted VM under Tracee. No verdicts. Lab
 
 ```
 tier2/
-  orchestrator.py   host: revert VM -> boot -> egress check -> push -> run -> pull evidence -> rules -> oracle report
-  profiles.py       host: category registry (task_type -> decoy sets, rule families, oracle checks); MALWARE_FAMILIES
+  orchestrator.py   host: revert VM -> boot -> egress check -> push -> run -> pull evidence -> rules -> oracle -> run_report.json
+                    (default: a CHAIN RUN of the Stage 3 Plan; --only FILE / --each = single files, for debugging)
+  chain.py          host: the Plan -> which final file(s) to start and how, readiness check, driver-log parsing, run_report.json
+  profiles.py       host: category registry (task_type -> decoy sets, rule families, oracle checks); chain_plan(); MALWARE_FAMILIES
   rules.py          host: deterministic signals over Tracee events (base rules + opt-in families + decoy rules)
   live.py           host: watch one detonation live (event stream), optional --hold to inspect the guest
   selfaudit.py      host: prove the lab works (revert, egress, capture fidelity vs a self-reported ledger)
+  stress.py         host: how much load the capture takes before Tracee loses events (drives the VM, ~10 min)
   guest/            pushed INTO the VM each run (stdlib only, runs as root there; never run on the host)
-    runner.py         starts Tracee, runs the target as an unprivileged user, writes events + done.json
+    runner.py         starts Tracee, runs the target as an unprivileged user, writes events + done.json (+ lost-event count)
+    chain_driver.py   forks a child per final file, logs which tasks ran / raised / replaced themselves, flushes Tracee's queues
     decoys.py         seeds fake documents/credentials + persistence baseline; diffs them after the run
-  probes/           benign test programs (see table); `python -m tier2.orchestrator tier2/probes` runs them all
-  tests/            unit tests on synthetic events, no VM:  python -m unittest tier2.tests.test_rules tier2.tests.test_categories
+    stress_count.py   counts one stress run's events and Tracee's `Lost N events` warnings inside the VM
+  probes/           benign test programs (see table); `python -m tier2.orchestrator tier2/probes --each` runs them all;
+                    chain_*/ are tiny harmless Plans (PLAN + TASK files) for the chain run
+  tests/            unit tests, no VM:  python -m unittest tier2.tests.test_rules tier2.tests.test_categories \
+                                          tier2.tests.test_stress tier2.tests.test_orchestrator tier2.tests.test_chain tier2.tests.test_signoff
   runs/             generated output of probe + live runs (git-ignored). Real sample runs write beside their samples.
 ```
 
 Commands (from `mvp/`; `python run_tier2_vm_sandbox.py ...` still works as a thin wrapper):
 
 ```
-python -m tier2.orchestrator tier2/probes --only probe_decoy_impact.py --category impact
-python -m tier2.orchestrator data/code_scripts/<run> --plan <PLAN.json> --section7-signoff-confirmed
+python -m tier2.orchestrator tier2/probes/chain_demo                       # chain run (default) of a harmless 3-file Plan
+python -m tier2.orchestrator data/code_scripts/<run>   # chain run of a Stage 3 run (its single PLAN_*.json; or --plan). The §7 sign-off is
+                                                         # read from ~/hermes-tier2/section7_signoff.json; --section7-signoff-confirmed = one-off
+python -m tier2.orchestrator <run> --only TASK_002_x.py --category impact  # ONE file on its own (debugging); --each = every file separately
 python -m tier2.live tier2/probes/probe_ledger.py [--hold]
 python -m tier2.selfaudit
+python -m tier2.stress [--level churn:5000:0:bigbuf ...]
 python -m tier2.rules <evidence_dir> --families all
 ```
 
@@ -39,6 +49,37 @@ python -m tier2.rules <evidence_dir> --families all
 | `probe_decoy_persistence` | known-bad: inert `.bashrc` line + autostart entry | `persistence.fs_diff.*` |
 | `probe_ledger` | capture-fidelity + base-rule known-bad: prints its own ledger of 21 actions (file I/O, setuid chmod, 5 execs incl. a shell spawn, 2 connects) | all 21 present in Tracee events, and the base rules fire (`selfaudit`) |
 | `probe_hang` | plumbing: sleeps forever | timeout kill-switch fires |
+| `probe_stress` | load generator for `tier2.stress`: a known number of file events at a chosen rate; a small harmless churn when run plain | in a plain run, all its events captured |
+
+Chain demos (`tier2/probes/chain_*/`, each a PLAN + TASK files, all harmless):
+
+| Plan | Role | Expected |
+|---|---|---|
+| `chain_demo` | 3 files; the last starts itself, the first one's output feeds the others | 3/3 tasks reached; `discovery.planted_facts_collected` observed |
+| `chain_call` | the final file has no entry point, only `report_tag()` | the driver calls it; return value logged, **not** a leak |
+| `chain_control` | known-good: arithmetic only | zero signals (the driver is invisible to the rules) |
+| `chain_noentry` | the final file only has a function that needs arguments | `not_runnable`, no VM booted, exit code 3 |
+| `chain_raise` | the entry point calls a dependency that raises | `TASK_002` state `raised`, with `ValueError` and the frames in both files |
+| `chain_hang` | never finishes (persistence = 30 s limit) | outcome `timed_out`; `TASK_001` `still_running_at_end`; the log survives the kill |
+| `chain_exec` | `os.execv`s a fresh interpreter, as a re-exec does | `TASK_001` state `replaced` (what it became, the new process's exit code); the driver survives and flushes |
+| `chain_sudo` | a dependency's `ensure_root()` re-launches the process under `sudo -E`, exactly the generated ransomware's mechanism, then prints its uid | `replaced` by `sudo -E python3 ...`, exit 0, the file ran again as root (`uid 0`), flush done. Its signals include sudo's own PAM/NSS activity (see CATEGORIES §10) |
+
+## Chain run (the default) and `run_report.json`
+
+Stage 3 writes one file per Plan task and the tasks import each other, so a dependency only runs when something that uses
+it runs. A chain run therefore boots the VM **once**, plants every decoy set, arms every rule family and starts the Plan's
+*final* file(s) (nothing depends on them) through `guest/chain_driver.py`; the dependencies run through their imports.
+Checks come from every task's `task_type` **and** ATT&CK tags; the time limit is the categories' limits added up (max 10
+min). Every run writes `run_report.json` into its evidence folder (and its path into `tier2_manifest.jsonl`):
+
+| outcome | meaning | exit code |
+|---|---|---|
+| `completed` / `timed_out` | a capture exists; per-task state, capture quality, signals and checks are in the report | 0 |
+| `not_runnable` | nothing can start the Plan (no plan, a task file missing or with a syntax error, a final file with no `__main__` block / module-level code / zero-argument provided function). No VM is booted; the report says which file and why | 3 |
+| `host_error` / `runner_error` | lab busy, preflight failed, VM or Tracee trouble: no usable capture | 1 |
+
+A Plan that cannot start is **reported, never patched**. A final file started by the driver calling a function is marked
+as such in the report (as delivered, running that file does nothing).
 
 Adding a category: see `docs/STAGE4_TIER2_CATEGORIES.md` §9.
 

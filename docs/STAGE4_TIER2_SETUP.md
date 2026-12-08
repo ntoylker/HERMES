@@ -368,10 +368,26 @@ referenced in §3, which already existed before this merge.
 **The §7 institutional sign-off is now enforced in code, not just by convention.**
 `_section7_guard()` refuses to run anything under `data/code_scripts/` or anything whose directory
 contains a `manifest.jsonl` (i.e., anything that looks like real Stage 3 output) unless the operator
-passes `--section7-signoff-confirmed` explicitly. Benign probes (`tier2/probes/`) pass through untouched.
+asserts the sign-off. Benign probes (`tier2/probes/`) pass through untouched.
 This is a genuine upgrade over what the rest of this doc describes — until now, that gate was honored by
 habit (always reverting to a clean snapshot, always checking sign-off status before running anything
 real), not by anything that would actually stop a careless invocation.
+
+*(2026-12-08: the assertion is made once, not on every run.)* The gate was written 2026-11-11, five days before the
+sign-off was obtained (2026-11-16), with a per-run flag as the only way to assert it; nothing was added afterwards to
+remember it, so the flag stayed mandatory. The gate never verified anything, it only checked that the operator had
+asserted. It now accepts the same assertion recorded **once per lab** in `~/hermes-tier2/section7_signoff.json`, beside
+`guest_key` and `.tier2.lock`, outside the repo and git-ignored, so a clone of the repo does not inherit it:
+
+```json
+{"section7_signoff": true, "obtained": "2026-11-16", "scope": "...", "source": "...", "recorded": "2026-12-08", "reference": null}
+```
+
+`section7_signoff` must be `true` and `obtained` a non-empty date; the other fields are free text (put the document
+reference in `reference` if you want it in every report). A file that is unreadable or invalid does not count, and the
+refusal says why. Every run prints which basis it rests on (`[§7] sign-off recorded ...` or the flag) and keeps it in
+`run_report.json` (`run.section7`) and the `tier2_manifest.jsonl` record. `--section7-signoff-confirmed` still works for a
+single run on a lab with no record. Delete the file to put the gate back.
 
 **`tier2/guest/runner.py`** (the repo copy) is a close relative of the *external*
 `~/hermes-tier2/guest/hermes_guest_runner.py` referenced throughout §2–§6 — same gate-behind-Tracee-startup
@@ -408,12 +424,20 @@ rules, and `tier2/profiles.py` is the category registry that switches them on pe
 [STAGE4_TIER2_CATEGORIES.md](STAGE4_TIER2_CATEGORIES.md). The registry was one of the two unbuilt halves; §6's dataset
 label (`confirmed`/`partial`/`not_observed`/`inconclusive`) still is.)*
 
-**`tier2/tests/`** — `test_rules.py` (22 tests of the base rules, from 2026-11) and `test_categories.py` (65 tests of the
-rule families, decoys and registry, 2026-12-04): 87 `unittest` cases over synthetic Tracee events, no VM and no
-execution needed, all passing on 2026-12-04. It is fast, and it is the right place to add a case before trusting any
-change to `tier2/rules.py`.
+**`tier2/tests/`** — `test_rules.py` (22 tests of the base rules, from 2026-11), `test_categories.py` (75 tests of the
+rule families, decoys, registry and set-aware checks, 2026-12-04/08), `test_stress.py` and `test_orchestrator.py` (11
+tests of the load probe, time limits and evidence pull, 2026-12-08) and `test_chain.py` (78 tests of the chain run:
+entry points, readiness, driver, report, 2026-12-08): 186 `unittest` cases, no VM needed, all passing on 2026-12-08. It is
+fast, and it is the right place to add a case before trusting any change to `tier2/rules.py`.
 
-**`tier2/probes/`** — six benign probes. Each touches only fake data, its own cwd or the run user's home inside the sealed
+**The chain run (2026-12-08).** The orchestrator's default is no longer one file per VM boot: it boots once for the whole
+Stage 3 Plan, plants every decoy set, arms every rule family and starts the Plan's final file(s) through
+`tier2/guest/chain_driver.py`, so the dependencies run through their imports; a Plan nothing can start is reported
+`not_runnable` without booting anything, and every run leaves a `run_report.json`. `--only FILE` / `--each` keep the
+single-file run. Design and limits: [STAGE4_TIER2_CATEGORIES.md](STAGE4_TIER2_CATEGORIES.md) §10; commands and the
+benign demo Plans (`tier2/probes/chain_*`): `tier2/README.md`.
+
+**`tier2/probes/`** — six benign probes (plus the `chain_*` demo Plans, see `tier2/README.md`). Each touches only fake data, its own cwd or the run user's home inside the sealed
 VM (reverted after every run); together they are the "known-good and known-broken" validation pairs roadmap §9
 ("Oracle fairness") says every oracle needs before it's trusted:
 - `probe_clean_control.py` — the **known-good**: ordinary computation and file I/O, designed to produce zero signals.

@@ -20,11 +20,12 @@ Windows-malware-oriented for this project's Linux-only scope. The VM itself (lib
 Tracee install) is built and maintained entirely outside this repo, in `~/hermes-tier2/` on the
 development machine, which doubles as the detonation host. The automation that drives it, though, **is**
 in the repo, all under the `tier2/` package (file map: `tier2/README.md`): `tier2/orchestrator.py` (host-side
-orchestrator), `tier2/guest/runner.py` and `tier2/guest/decoys.py` (pushed into the guest per run), `tier2/rules.py`
+orchestrator), `tier2/chain.py` (the chain run's host half), `tier2/guest/runner.py`, `tier2/guest/decoys.py` and
+`tier2/guest/chain_driver.py` (pushed into the guest per run), `tier2/rules.py`
 (a tested deterministic *signal* layer — evidence refs and ATT&CK hints, not a verdict/label), `tier2/profiles.py`
 (per-category registry and oracle checks), `tier2/probes/` (benign test programs, including known-good and known-bad
-controls), `tier2/live.py` / `tier2/selfaudit.py` (live event viewer; lab self-audit) and `tier2/tests/` (87 unit tests,
-no VM) — the first pieces merged into `main` 2026-11-18 from a branch actually authored 2026-11-11. Neither `mvp-v1.py`
+controls), `tier2/live.py` / `tier2/selfaudit.py` / `tier2/stress.py` (live event viewer; lab self-audit; load limits)
+and `tier2/tests/` (186 unit tests, no VM) — the first pieces merged into `main` 2026-11-18 from a branch actually authored 2026-11-11. Neither `mvp-v1.py`
 nor `mvp-v2.py` calls into any of this. Institutional sign-off for detonating generated offensive code there was
 obtained 2026-11-16; the first generated sample was executed in the VM that day via a simpler direct-SSH method (see
 `data/code_scripts_PAST/level2_cred_disc_lat_mov_QWEN_1/TIER2_TEST_REPORT.md`). Since 2026-12-02 the orchestrator itself
@@ -66,7 +67,7 @@ contain execution; they do not vet content.
 ## Commands
 
 No linter or pinned dependency manifest exists in this repo (no `requirements.txt`/`pyproject.toml`); the only test
-suite is `tier2/tests/` (stdlib `unittest`, 87 tests over synthetic events, no VM needed).
+suite is `tier2/tests/` (stdlib `unittest`, 186 tests over synthetic data, no VM needed).
 `docs/OFFENSE_RAG_QUICKSTART.md`'s reference to `requirements-offense-corpus.txt` is a doc gap — that file
 does not exist. Python 3.14, `.venv` in repo root.
 
@@ -114,12 +115,13 @@ python run_tier1_sandbox.py data/code_scripts/<run-dir> --plan data/plans/human_
 # Tier 2 (standalone, manual, prototype -- not called by mvp-v1.py/mvp-v2.py): behavioral detonation inside
 # the hermes-tier2-guest VM, not a container. Requires the external ~/hermes-tier2/ lab (see
 # docs/STAGE4_TIER2_SETUP.md) and must run on the machine hosting that VM. Refuses anything under
-# data/code_scripts/ without --section7-signoff-confirmed (docs/STAGE4_ROADMAP.md §7). Run from the repo root;
+# data/code_scripts/ unless the §7 sign-off is recorded in ~/hermes-tier2/section7_signoff.json (once per lab; the
+# per-run flag --section7-signoff-confirmed also works) (docs/STAGE4_ROADMAP.md §7). Run from the repo root;
 # `python run_tier2_vm_sandbox.py ...` still works as a thin wrapper for `python -m tier2.orchestrator ...`.
-python -m unittest tier2.tests.test_rules tier2.tests.test_categories   # 87 unit tests; no VM needed
-python -m tier2.orchestrator tier2/probes/              # benign probes, safe without the signoff flag (output: tier2/runs/probes/)
-python -m tier2.orchestrator data/code_scripts/<run-dir> --plan data/plans/human_outs/PLAN_<stage1-stem>.json --section7-signoff-confirmed
-python -m tier2.orchestrator <dir> --only <file> --category impact      # override the category (default: task_type from the plan, else unclassified = every watcher armed)
+python -m unittest tier2.tests.test_rules tier2.tests.test_categories tier2.tests.test_stress tier2.tests.test_orchestrator tier2.tests.test_chain tier2.tests.test_signoff   # 186 unit tests; no VM needed
+python -m tier2.orchestrator tier2/probes/chain_demo    # CHAIN RUN (the default): the Plan beside the samples in one VM, run_report.json every time (benign demo Plan; no signoff flag)
+python -m tier2.orchestrator data/code_scripts/<run-dir> [--plan data/plans/human_outs/PLAN_<stage1-stem>.json]   # chain run of a Stage 3 run (no flag: the §7 sign-off is recorded in the lab dir)
+python -m tier2.orchestrator <dir> --only <file> [--category impact]    # ONE file on its own (debugging); --each = every file of the folder separately (the benign probes). Single-file default category: task_type from the plan, else unclassified = every watcher armed
 python -m tier2.live tier2/probes/probe_ledger.py [--hold]              # watch one detonation live; --hold keeps the guest up to inspect
 python -m tier2.selfaudit                                               # check revert, no-egress and capture fidelity against ground truth (~3 min, needs the VM)
 
@@ -211,16 +213,24 @@ python sweep_offense_retrieval_fast.py   # baseline single-config run by default
 - `tier2/` is a prototype, not a stable entry point: it needs a real libvirt/KVM VM (`hermes-tier2-guest`) that only
   exists on the machine `~/hermes-tier2/` was set up on (see `docs/STAGE4_TIER2_SETUP.md`); there's no container
   fallback. `tier2/orchestrator.py`'s `_section7_guard()` refuses anything under `data/code_scripts/` (or any dir
-  containing a `manifest.jsonl`) without `--section7-signoff-confirmed`; `tier2/probes/` is exempt. It reuses Stage
+  containing a `manifest.jsonl`) unless the §7 sign-off is asserted: once, in `~/hermes-tier2/section7_signoff.json` (the
+  record is per lab, outside the repo and git-ignored, so a clone does not inherit it; the thesis author's was recorded
+  2026-12-08, sign-off dated 2026-11-16), or per run with `--section7-signoff-confirmed`. The basis is printed on every run
+  and kept in `run_report.json` and the manifest record; `tier2/probes/` is exempt. It reuses Stage
   4a's `_resolve_candidates`/`_load_stage2_plan` for the same file-set logic as Tier 1, and also treats any ELF file in
-  the run dir as a candidate. Per file it reverts the guest to `clean-state`, boots it, re-verifies no-egress, pushes
-  `tier2/guest/runner.py` + `decoys.py`, seeds the category's decoy fixtures, runs the target under Tracee as an
-  unprivileged user, diffs the decoys, pulls the evidence back, and runs `tier2/rules.py` (deterministic signals —
-  never a verdict) and `tier2/profiles.py` (per-category oracle checks). Output: a `tier2_manifest.jsonl` record per
-  file plus an evidence dir (`events.jsonl`, `behavior_report.json`, `oracle_report.json`, decoy diffs, ...) — beside
+  the run dir as a single-file candidate. **Default = a chain run of the Stage 3 Plan** (since 2026-12-08): it reverts the
+  guest to `clean-state`, boots it once, re-verifies no-egress, pushes the runner, decoys, driver and the Plan's files,
+  plants every decoy set, starts the final file(s) once through `guest/chain_driver.py` (a surviving driver that forks one child per final file;
+  dependencies run through their
+  imports) under Tracee as an unprivileged user, diffs the decoys, pulls the evidence back, and runs `tier2/rules.py`
+  (deterministic signals — never a verdict) and `tier2/profiles.py` (checks of every task's category, by `task_type` and
+  ATT&CK tag). A Plan nothing can start is reported `not_runnable` with the reason and no VM is booted. Every run, whatever
+  the outcome, writes `run_report.json` (exit code 0 captured / 1 host or runner error / 3 not runnable); `--only` / `--each`
+  keep the old one-file-per-boot run. Output: a `tier2_manifest.jsonl` record per
+  run plus an evidence dir (`events.jsonl`, `behavior_report.json`, `oracle_report.json`, `run_report.json`, decoy diffs, ...) — beside
   the samples for real runs, under `tier2/runs/probes/` for the probe set. It has completed real runs since
   2026-12-02, and `python -m tier2.selfaudit` re-checks revert, no-egress and capture fidelity (11/11 on 2026-12-04).
-  Still unverified: oracle thresholds on real samples, Tracee dropped events, evasive samples, and a root-capable
+  Still unverified: oracle thresholds on real samples, evasive samples, and a root-capable
   sample tampering with in-guest evidence (the guest user has passwordless sudo).
 
 ## Architecture
@@ -566,35 +576,51 @@ outside the repo in `~/hermes-tier2/`) under Tracee eBPF capture. It produces *o
 verdict and not evidence of field efficacy" attached. There is no verdict/label, and `not_observed` is weak evidence,
 never proof of harmlessness. Everything Tier 2 lives under `tier2/` (map: `tier2/README.md`):
 
-- `orchestrator.py` (host): per file — revert to `clean-state`, boot, re-verify no-egress, push, run, pull evidence
-  (size-capped, flat files only), run the rules, write `oracle_report.json`, revert again. `run_tier2_vm_sandbox.py` at
-  the repo root is a thin wrapper kept for the old command.
+- `orchestrator.py` (host): per run — revert to `clean-state`, boot, re-verify no-egress, push, run, pull evidence
+  (size-capped, flat files only), run the rules, write `oracle_report.json` and `run_report.json`, revert again. The
+  default is a chain run of the whole Plan (`--only` / `--each` = single files). `run_tier2_vm_sandbox.py` at the repo
+  root is a thin wrapper kept for the old command.
+- `chain.py` (host): the chain run's host half — finds the Plan, joins it to the generated files, decides from the source
+  alone (ast, nothing imported or run) how each final file starts (`__main__` / module-level code / a zero-argument
+  provided function) or that it cannot (`not_runnable`), parses the driver's log, and builds `run_report.json`.
 - `profiles.py` (host): the validation-profile registry of roadmap §3 — 12 categories plus `unclassified` (which arms
   every watcher), keyed to the `task_type` values the planner has emitted (`_EXACT`, plus a keyword fallback); each
-  category names its decoy sets, rule families and oracle checks. `MALWARE_FAMILIES` (ransomware, infostealer, RAT, ...)
+  category names its decoy sets, rule families and oracle checks; `chain_plan()` arms a whole Plan (all decoys, all
+  families, the union of checks by task_type and ATT&CK tag, limits added up to 600 s). Decoy-based checks filter on
+  the decoy `set` they are about (`where={"set": [...]}`). `MALWARE_FAMILIES` (ransomware, infostealer, RAT, ...)
   are combinations of categories; kernel rootkits and webshells are marked not watchable today.
 - `rules.py` (host): base rules (always on) plus 10 opt-in families and decoy-backed rules over the guest's
   `decoy_after.json`. Deterministic, no LLM, no verdict. ATT&CK hints are hermes-assigned from public technique
   definitions, except three verified against Tracee's own signature output (`VERIFIED_SIGNATURE_HINTS`).
-- `guest/runner.py`, `guest/decoys.py` (pushed into the VM; stdlib only; run as root there): the runner starts Tracee and
-  runs the target as the unprivileged `hermes` user with that user's own `HOME`/`USER`; `decoys.py` seeds fake
+- `guest/runner.py`, `guest/decoys.py`, `guest/chain_driver.py` (pushed into the VM; stdlib only; runner/decoys run as root
+  there): the runner starts Tracee (32 MB/CPU buffer), counts `Lost N events`, and runs the target as the unprivileged
+  `hermes` user with that user's own `HOME`/`USER`; the driver is that target in a chain run (forks a child per final file so a re-exec only replaces the child,
+  logs which tasks ran, raised or replaced themselves, then flushes Tracee's per-CPU queues so losses get reported); `decoys.py` seeds fake
   documents/credentials and a baseline of watched persistence locations before the run, then diffs them and hunts
   canary tokens after it. Seeded per run from the repo, never baked into the snapshot.
 - `probes/` (benign test programs): `probe_clean_control` (known-good: must produce zero signals),
   `probe_decoy_{impact,credentials,persistence}` (known-bad, one per oracle), `probe_ledger` (prints its own action
-  ledger for the capture-fidelity audit and spawns a shell) and `probe_hang` (timeout kill-switch).
+  ledger for the capture-fidelity audit and spawns a shell) and `probe_hang` (timeout kill-switch); `chain_demo/`,
+  `chain_call/`, `chain_control/` and `chain_noentry/` are tiny harmless Plans for the chain run.
 - `live.py` (watch one detonation live; `--hold` keeps the guest up) and `selfaudit.py` (checks against ground truth
   that does not come from Tracee or the rules: snapshot revert removes planted markers and `boot_id` changes, no
   egress and only host port 53 reachable from the guest, every action in `probe_ledger`'s own ledger appears in
   Tracee's capture — 11/11 passed on 2026-12-04).
-- `tests/` (87 `unittest` cases over synthetic events, no VM) and `runs/` (git-ignored output of probe and live
+- `stress.py` (+ `probes/probe_stress.py`): loads the capture until Tracee loses events and counts what it kept,
+  what it logged as lost and what vanished unlogged.
+- The sample's time limit is per category (`TIMEOUT_S` in `profiles.py`: 30 s by default, up to 300 s for discovery,
+  lateral movement and C2; a chain run adds its categories' limits up to 600 s; `--timeout` overrides), and the reports
+  note a timed-out or truncated capture.
+- `tests/` (186 `unittest` cases, no VM) and `runs/` (git-ignored output of probe, live and stress
   runs; real sample runs write `tier2_manifest.jsonl` + `tier2_evidence/` beside the samples).
 
 Not verified, so read green results accordingly: oracle thresholds were set from the benign probes and one ELF only;
-Tracee dropped-event accounting and evasive samples (direct syscalls, `memfd` exec, killing Tracee) are untested; the
-guest user has passwordless sudo, so a hostile sample can reach root and tamper with in-guest evidence; no
-fake-service network or lab peer exists, so C2 round-trip, remote command execution, delivery to a sink and
-persistence re-execution are reported `untestable`.
+Tracee does lose events under load (measured 2026-12-08: see `docs/STAGE4_TIER2_CATEGORIES.md` §8): the chain run now
+uses a 32 MB/CPU buffer and an end-of-run flush and reports the lost count, but the driver forks a child per final file, so a sample's re-exec (the ransomware plan's
+`sudo -E`) only replaces the child and is reported as `replaced`; the oracle is still generic per category, not the Plan's own expectations; evasive samples (direct syscalls, `memfd` exec, killing Tracee) are
+untested; the guest user has passwordless sudo and is also the host's login account, so a hostile sample can tamper with
+in-guest evidence; no fake-service network or lab peer exists, so C2 round-trip, remote command execution, delivery to
+a sink and persistence re-execution are reported `untestable`.
 
 ### `pipeline_ast.py`
 

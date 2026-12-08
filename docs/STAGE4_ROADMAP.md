@@ -205,7 +205,10 @@ Rung 4 means deliberately detonating code intended to be malicious. Before any o
   VM-level isolation with snapshots for anything beyond self-test; disposable/air-gapped detonation host;
   kill-switch; strict time/resource caps. *(2026-11-18: the sign-off gate above is now literally "enforced
   in code" for the first time — `tier2/orchestrator.py`'s `_section7_guard()` refuses to run anything
-  under `data/code_scripts/` without an explicit `--section7-signoff-confirmed` flag. The no-egress check
+  under `data/code_scripts/` without an explicit `--section7-signoff-confirmed` flag. *(2026-12-08: the flag no longer has
+  to be passed on every run. The sign-off, which was obtained 2026-11-16, is recorded once in
+  `~/hermes-tier2/section7_signoff.json`; the gate reads it, prints the basis on every run and keeps it in the report. The
+  flag still works for a one-off.)* The no-egress check
   is also now re-verified empirically on every single run, not just checked once. See
   `docs/STAGE4_TIER2_SETUP.md` §8a. Fake-service networking, the per-category profiles, and the verdict
   label are still not code-enforced anywhere.)*
@@ -406,7 +409,16 @@ now lives in the dedicated companion doc, [STAGE4_TIER2_SETUP.md](STAGE4_TIER2_S
 - **The ELF's impact check is `not_observed`.** That is strongly indicated by the capture rather than directly observed:
   its `AESGCM` import is guarded, no event touches any `cryptography` file, the output bundle is 12 bytes and all 43
   decoys are byte-identical afterwards. The sample was not modified (repairing generated code is a non-goal).
-- **Still unverified:** the oracle thresholds beyond the benign probes and this one ELF; Tracee dropped-event accounting;
-  evasive samples; a root-capable sample tampering with in-guest evidence (the guest user has passwordless sudo).
+- **Still unverified:** the oracle thresholds beyond the benign probes and this one ELF; evasive samples; a sample
+  tampering with in-guest evidence (the guest user has passwordless sudo and is also the host's login account).
+- **Measured 2026-12-08:** Tracee loses events under load, often without logging it (`STAGE4_TIER2_CATEGORIES.md` §8).
+  *(Same day: the chain run uses a 32 MB/CPU buffer, ends with a flush so losses get reported, and counts them in
+  `run_report.json`.)*
+- **2026-12-08, the chain run.** Tier 2 now tests the Stage 3 **Plan**, not one file: one VM boot, every decoy set and rule
+  family armed, the final file(s) started once through an in-guest driver, checks from every task's `task_type` and ATT&CK
+  tags, and a `run_report.json` for every outcome (`completed`, `timed_out`, `not_runnable` with the reason, `host_error`,
+  `runner_error`) — the input for the planned LLM-judge and Stage 3 repair loop. Found on the way: arming from a task's
+  own label missed decoys and checks its dependencies needed, and three decoy checks accepted a hit from the wrong decoy
+  set (fixed; `STAGE4_TIER2_CATEGORIES.md` §7, §10). Still no §6 verdict, and the oracle is still generic per category.
 - **Layout:** everything Tier 2 now lives in the `tier2/` package (`tier2/README.md`); `run_tier2_vm_sandbox.py` remains
   as a thin wrapper for the old command.
