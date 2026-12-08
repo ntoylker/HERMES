@@ -1,0 +1,33 @@
+# systemd unit: load the Tier 2 host-isolation firewall table at every host boot, before libvirt brings the lab
+# bridge (virbr-hermes) up, so there is never a moment where the sample VM could reach the host.
+#
+# It reads a root-owned COPY of the rules (/etc/hermes-tier2/host-isolation.nft), not the file in the repo: a root service
+# must not execute a file your user account can edit. After changing tier2/host-isolation.nft, re-run the install
+# commands below (or `sudo systemctl reload hermes-tier2-isolation`) to refresh the copy.
+#
+# Install (once):
+#   sudo install -D -m 0644 -o root -g root tier2/host-isolation.nft /etc/hermes-tier2/host-isolation.nft
+#   sudo install -m 0644 -o root -g root tier2/hermes-tier2-isolation.service /etc/systemd/system/hermes-tier2-isolation.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now hermes-tier2-isolation.service
+#
+# Check:   systemctl status hermes-tier2-isolation      sudo nft list table inet hermes_isolation
+# Remove:  sudo systemctl disable --now hermes-tier2-isolation.service   (stopping it removes the table too)
+
+[Unit]
+Description=HERMES Tier 2: isolate the sample VM from the host (nftables table hermes_isolation)
+Documentation=file:///etc/hermes-tier2/host-isolation.nft
+Wants=network-pre.target
+Before=network-pre.target libvirtd.service libvirt-guests.service
+After=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# The rules file replaces the table in one transaction (create-if-missing, delete, define), so a reload never leaves a gap.
+ExecStart=/usr/sbin/nft -f /etc/hermes-tier2/host-isolation.nft
+ExecReload=/usr/sbin/nft -f /etc/hermes-tier2/host-isolation.nft
+ExecStop=-/usr/sbin/nft delete table inet hermes_isolation
+
+[Install]
+WantedBy=multi-user.target

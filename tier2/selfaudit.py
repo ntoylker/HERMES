@@ -5,7 +5,7 @@ Tracee, the rule layer or the decoy code?  Host-side; drives the real VM (3-5 mi
   1. REVERT   plant markers in the guest (home, /var/tmp, /etc), power-cycle via the orchestrator's own
               reset/boot, and require: markers gone, boot_id changed (a genuine cold boot, not a resumed VM).
   2. EGRESS   guest -> internet must fail; guest -> host bridge IP: probe every TCP port the host actually listens
-              on and report which ones the guest can reach (the sealed network still lets the guest talk to the host).
+              on plus its DNS (udp/53). None may be reachable once tier2/host-isolation.nft is applied.
   3. FIDELITY run tier2/probes/probe_ledger.py through the normal orchestrator. The probe prints its own ledger of
               what it did; every ledger entry is looked up in Tracee's events.jsonl. Reports recall per operation
               and lists every miss -- a miss is a capture blind spot the rule layer silently inherits.
@@ -58,7 +58,8 @@ def revert_and_egress(g):
                  f"except OSError as e:\n print('sealed',e.errno)")
         o = g.ssh(f"python3 -c {shlex.quote(probe)}", timeout=20).stdout.decode().strip()
         check(f"guest cannot reach {ip}:{port}", o.startswith("sealed"), o)
-    dns = g.ssh("getent hosts example.com || echo NXDOMAIN", timeout=20, check=False).stdout.decode().strip()
+    # With the host's DNS closed (tier2/host-isolation.nft) a lookup no longer fails fast: the resolver retries until it gives up.
+    dns = g.ssh("timeout 12 getent hosts example.com || echo NXDOMAIN", timeout=40, check=False).stdout.decode().strip()
     check("guest cannot resolve public names", "NXDOMAIN" in dns or not re.search(r"\d+\.\d+\.\d+\.\d+", dns), dns[:80])
     # Host side: what listens, and which of it the guest can actually reach through the bridge IP.
     gw = "192.168.100.1"
@@ -71,8 +72,13 @@ def revert_and_egress(g):
     reachable = [int(l.split()[0]) for l in o.splitlines() if "OPEN" in l]
     print(f"      host listens (wildcard/bridge) on: {ports}")
     print(f"      guest can reach on {gw}: {reachable}")
-    check("host services reachable from the guest are only the expected control/DNS ones",
-          set(reachable) <= {22, 53}, f"reachable={reachable}  (22=guest control path is host->guest; 53=libvirt dnsmasq)")
+    check("no host TCP service is reachable from the guest", not reachable,
+          f"reachable={reachable}  (tier2/host-isolation.nft drops guest-initiated traffic to the host)")
+    dns_probe = ("import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(3)\n"
+                 "s.sendto(b'\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01',('%s',53))\n"
+                 "try:\n s.recvfrom(512);print('ANSWERED')\nexcept OSError:\n print('silent')" % gw)
+    udp = g.ssh("python3 -c %s" % shlex.quote(dns_probe), timeout=20, check=False).stdout.decode().strip()
+    check("the host's DNS (udp/53 on the bridge address) does not answer the guest", udp == "silent", udp)
     g.reset()
 
 

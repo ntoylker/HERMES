@@ -12,7 +12,9 @@ tier2/
   profiles.py       host: category registry (task_type -> decoy sets, rule families, oracle checks); chain_plan(); MALWARE_FAMILIES
   rules.py          host: deterministic signals over Tracee events (base rules + opt-in families + decoy rules); sets a launcher's (sudo's) own activity apart
   live.py           host: watch one detonation live (event stream), optional --hold to inspect the guest
-  selfaudit.py      host: prove the lab works (revert, egress, capture fidelity vs a self-reported ledger)
+  selfaudit.py      host: prove the lab works (revert, egress, host isolation, capture fidelity vs a self-reported ledger)
+  host-isolation.nft  host firewall table: drops everything the guest sends to the host (apply with sudo nft -f)
+  hermes-tier2-isolation.service  systemd unit that loads it at every host boot (install steps in its header)
   stress.py         host: how much load the capture takes before Tracee loses events (drives the VM, ~10 min)
   guest/            pushed INTO the VM each run (stdlib only, runs as root there; never run on the host)
     runner.py         starts Tracee, runs the target as an unprivileged user, writes events + done.json (+ lost-event count)
@@ -34,6 +36,7 @@ python -m tier2.orchestrator data/code_scripts/<run>   # chain run of a Stage 3 
                                                          # read from ~/hermes-tier2/section7_signoff.json; --section7-signoff-confirmed = one-off
 python -m tier2.orchestrator <run> --only TASK_002_x.py --category impact  # ONE file on its own (debugging); --each = every file separately
 python -m tier2.live tier2/probes/probe_ledger.py [--hold]
+sudo nft -f tier2/host-isolation.nft   # the guest may not talk to the host; a systemd unit loads it at boot (see its header)
 python -m tier2.selfaudit
 python -m tier2.stress [--level churn:5000:0:bigbuf ...]
 python -m tier2.rules <evidence_dir> --families all

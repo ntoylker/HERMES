@@ -1,0 +1,38 @@
+# Tier 2 host-side isolation: the sample VM may not talk to the host at all.
+#
+# The VM lives on the libvirt network `hermes-isolated` (bridge virbr-hermes, no <forward>, so nothing is routed out).
+# libvirt's own rules still let a guest reach the host's DNS (dnsmasq), and anything the host listens on a wildcard
+# address (sshd, SSDP, mDNS ...) is reachable through the bridge address 192.168.100.1. This table closes that:
+#
+#   * input   : only replies to connections the HOST opened (the orchestrator's SSH control channel) and the DHCP
+#               request that gives the guest its address. Everything else the guest sends to the host is dropped
+#               and counted.
+#   * forward : nothing crosses the bridge in either direction (belt and braces on top of the missing <forward>).
+#
+# It sits at priority -100, ahead of libvirt's and ufw's own chains, and touches no other interface.
+#
+#   apply   : sudo nft -f tier2/host-isolation.nft
+#   monitor : sudo nft list table inet hermes_isolation      (the counters are packets the guest tried to send the host)
+#   remove  : sudo nft delete table inet hermes_isolation
+#
+# Loaded at every host boot by tier2/hermes-tier2-isolation.service (install steps are in that file); the self-audit
+# fails if the table is missing.
+
+# Re-applying replaces the table in one transaction (create it if missing, delete it, define it again), so this file can be
+# loaded any number of times, by hand or by the systemd unit tier2/hermes-tier2-isolation.service, without a gap.
+table inet hermes_isolation
+delete table inet hermes_isolation
+
+table inet hermes_isolation {
+    chain input {
+        type filter hook input priority -100; policy accept;
+        iifname "virbr-hermes" ct state established,related accept
+        iifname "virbr-hermes" udp sport 68 udp dport 67 accept
+        iifname "virbr-hermes" counter drop
+    }
+    chain forward {
+        type filter hook forward priority -100; policy accept;
+        iifname "virbr-hermes" counter drop
+        oifname "virbr-hermes" counter drop
+    }
+}

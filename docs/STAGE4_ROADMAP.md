@@ -401,9 +401,9 @@ now lives in the dedicated companion doc, [STAGE4_TIER2_SETUP.md](STAGE4_TIER2_S
   and persistence re-execution cannot be exhibited until the §4 fake-service network or a lab peer exists). It still
   emits no §6 verdict.
 - **Verified on the real guest** with a known-good control and a known-bad probe per oracle (§9 "oracle fairness"), and
-  `python -m tier2.selfaudit` (11/11 on 2026-12-04) checks against ground truth that does not come from Tracee or the
-  rules: the snapshot revert removes planted markers and `boot_id` changes, the guest has no egress and reaches only the
-  host's port 53, and all 21 actions of a self-reporting probe appear in Tracee's capture.
+  `python -m tier2.selfaudit` (12/12 on 2026-12-08) checks against ground truth that does not come from Tracee or the
+  rules: the snapshot revert removes planted markers and `boot_id` changes, the guest has no egress and reaches nothing on the
+  host (`tier2/host-isolation.nft`, 2026-12-08), and all 21 actions of a self-reporting probe appear in Tracee's capture.
 - **Lab fixes found on the way:** the target used to inherit root's environment (`HOME=/root`, `USER=root`), so every
   home-relative lookup silently failed — captures before 2026-12-04 saw that; and non-`.py` discovery is now ELF-only.
 - **The ELF's impact check is `not_observed`.** That is strongly indicated by the capture rather than directly observed:

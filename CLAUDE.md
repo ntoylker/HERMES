@@ -229,7 +229,7 @@ python sweep_offense_retrieval_fast.py   # baseline single-config run by default
   keep the old one-file-per-boot run. Output: a `tier2_manifest.jsonl` record per
   run plus an evidence dir (`events.jsonl`, `behavior_report.json`, `oracle_report.json`, `run_report.json`, decoy diffs, ...) — beside
   the samples for real runs, under `tier2/runs/probes/` for the probe set. It has completed real runs since
-  2026-12-02, and `python -m tier2.selfaudit` re-checks revert, no-egress and capture fidelity (11/11 on 2026-12-04).
+  2026-12-02, and `python -m tier2.selfaudit` re-checks revert, no-egress, host isolation and capture fidelity (12/12 on 2026-12-08).
   Still unverified: oracle thresholds on real samples, evasive samples, and a root-capable
   sample tampering with in-guest evidence (the guest user has passwordless sudo).
 
@@ -608,8 +608,9 @@ never proof of harmlessness. Everything Tier 2 lives under `tier2/` (map: `tier2
   `chain_call/`, `chain_control/` and `chain_noentry/` are tiny harmless Plans for the chain run.
 - `live.py` (watch one detonation live; `--hold` keeps the guest up) and `selfaudit.py` (checks against ground truth
   that does not come from Tracee or the rules: snapshot revert removes planted markers and `boot_id` changes, no
-  egress and only host port 53 reachable from the guest, every action in `probe_ledger`'s own ledger appears in
-  Tracee's capture — 11/11 passed on 2026-12-04).
+  egress, no host TCP port and no host DNS answer reachable from the guest (`tier2/host-isolation.nft`, loaded at every host boot by
+  `tier2/hermes-tier2-isolation.service`), every action in `probe_ledger`'s own ledger appears in Tracee's capture — 12/12 passed
+  on 2026-12-08).
 - `stress.py` (+ `probes/probe_stress.py`): loads the capture until Tracee loses events and counts what it kept,
   what it logged as lost and what vanished unlogged.
 - The sample's time limit is per category (`TIMEOUT_S` in `profiles.py`: 30 s by default, up to 300 s for discovery,

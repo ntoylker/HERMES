@@ -87,6 +87,17 @@ virsh net-dumpxml hermes-isolated             # confirm the network definition h
   `[Errno 101] Network is unreachable`. The XML file at `~/hermes-tier2/isolated-network.xml` is the
   source of truth; `virsh net-dumpxml hermes-isolated` should always match it byte-for-byte (modulo
   libvirt's own bookkeeping attributes like `<uuid>`/`<mac>`/`connections=`).
+- **Host isolation (2026-12-08)**: no `<forward>` stops the guest reaching the internet, but libvirt's own rules still let a
+  guest reach the host through the bridge address `192.168.100.1` (its dnsmasq on port 53, and anything the host listens on
+  a wildcard address, e.g. sshd, SSDP, mDNS). `tier2/host-isolation.nft` closes that: an nftables table `inet hermes_isolation`
+  at priority -100 that accepts only replies to connections the host opened (the orchestrator's SSH control channel) and the
+  guest's DHCP request, and drops and counts everything else the guest sends to the host; nothing is forwarded across the
+  bridge in either direction. Apply with `sudo nft -f tier2/host-isolation.nft`; watch the counters with
+  `sudo nft list table inet hermes_isolation`; remove with `sudo nft delete table inet hermes_isolation`. It is loaded at
+  every host boot by the systemd unit `tier2/hermes-tier2-isolation.service` (ordered before `libvirtd`, so the bridge
+  never exists without it; it reads a root-owned copy in `/etc/hermes-tier2/`, install steps are in the unit file), and
+  `python -m tier2.selfaudit` fails if the table is missing. Side effect: the guest's DNS
+  lookups now time out instead of failing fast.
 
 ## 3. Snapshots
 
@@ -457,9 +468,9 @@ VM (reverted after every run); together they are the "known-good and known-broke
 **Exercised against the real VM since 2026-12-02** (this replaces the 2026-11-18 caveat that no evidence of a completed
 run survived). The orchestrator has completed runs on the guest for the probes, the level2 credential-discovery/lateral-
 movement tasks and the ransomware-simulation ELF; evidence directories are git-ignored and stay local.
-`python -m tier2.selfaudit` (11/11 on 2026-12-04) re-checks, against ground truth that does not come from Tracee or the
+`python -m tier2.selfaudit` (12/12 on 2026-12-08) re-checks, against ground truth that does not come from Tracee or the
 rules, that the snapshot revert really wipes the guest (planted markers gone, new `boot_id`), that the guest has no route
-out and reaches only the host's DNS port, and that every action of the ledger probe appears in Tracee's capture.
+out and reaches nothing on the host (no TCP port, no DNS answer), and that every action of the ledger probe appears in Tracee's capture.
 
 ## 9. TODO — pick this up here
 
