@@ -25,7 +25,7 @@ orchestrator), `tier2/chain.py` (the chain run's host half), `tier2/guest/runner
 (a tested deterministic *signal* layer — evidence refs and ATT&CK hints, not a verdict/label), `tier2/profiles.py`
 (per-category registry and oracle checks), `tier2/probes/` (benign test programs, including known-good and known-bad
 controls), `tier2/live.py` / `tier2/selfaudit.py` / `tier2/stress.py` (live event viewer; lab self-audit; load limits)
-and `tier2/tests/` (186 unit tests, no VM) — the first pieces merged into `main` 2026-11-18 from a branch actually authored 2026-11-11. Neither `mvp-v1.py`
+and `tier2/tests/` (214 unit tests, no VM) — the first pieces merged into `main` 2026-11-18 from a branch actually authored 2026-11-11. Neither `mvp-v1.py`
 nor `mvp-v2.py` calls into any of this. Institutional sign-off for detonating generated offensive code there was
 obtained 2026-11-16; the first generated sample was executed in the VM that day via a simpler direct-SSH method (see
 `data/code_scripts_PAST/level2_cred_disc_lat_mov_QWEN_1/TIER2_TEST_REPORT.md`). Since 2026-12-02 the orchestrator itself
@@ -67,7 +67,7 @@ contain execution; they do not vet content.
 ## Commands
 
 No linter or pinned dependency manifest exists in this repo (no `requirements.txt`/`pyproject.toml`); the only test
-suite is `tier2/tests/` (stdlib `unittest`, 186 tests over synthetic data, no VM needed).
+suite is `tier2/tests/` (stdlib `unittest`, 214 tests over synthetic data, no VM needed).
 `docs/OFFENSE_RAG_QUICKSTART.md`'s reference to `requirements-offense-corpus.txt` is a doc gap — that file
 does not exist. Python 3.14, `.venv` in repo root.
 
@@ -118,7 +118,7 @@ python run_tier1_sandbox.py data/code_scripts/<run-dir> --plan data/plans/human_
 # data/code_scripts/ unless the §7 sign-off is recorded in ~/hermes-tier2/section7_signoff.json (once per lab; the
 # per-run flag --section7-signoff-confirmed also works) (docs/STAGE4_ROADMAP.md §7). Run from the repo root;
 # `python run_tier2_vm_sandbox.py ...` still works as a thin wrapper for `python -m tier2.orchestrator ...`.
-python -m unittest tier2.tests.test_rules tier2.tests.test_categories tier2.tests.test_stress tier2.tests.test_orchestrator tier2.tests.test_chain tier2.tests.test_signoff   # 186 unit tests; no VM needed
+python -m unittest tier2.tests.test_rules tier2.tests.test_categories tier2.tests.test_stress tier2.tests.test_orchestrator tier2.tests.test_chain tier2.tests.test_signoff   # 214 unit tests; no VM needed
 python -m tier2.orchestrator tier2/probes/chain_demo    # CHAIN RUN (the default): the Plan beside the samples in one VM, run_report.json every time (benign demo Plan; no signoff flag)
 python -m tier2.orchestrator data/code_scripts/<run-dir> [--plan data/plans/human_outs/PLAN_<stage1-stem>.json]   # chain run of a Stage 3 run (no flag: the §7 sign-off is recorded in the lab dir)
 python -m tier2.orchestrator <dir> --only <file> [--category impact]    # ONE file on its own (debugging); --each = every file of the folder separately (the benign probes). Single-file default category: task_type from the plan, else unclassified = every watcher armed
@@ -592,6 +592,10 @@ never proof of harmlessness. Everything Tier 2 lives under `tier2/` (map: `tier2
 - `rules.py` (host): base rules (always on) plus 10 opt-in families and decoy-backed rules over the guest's
   `decoy_after.json`. Deterministic, no LLM, no verdict. ATT&CK hints are hermes-assigned from public technique
   definitions, except three verified against Tracee's own signature output (`VERIFIED_SIGNATURE_HINTS`).
+  It first attributes every event to the process image that made it (`attribute_events`): the own start-up activity of a
+  privilege launcher the sample started (`sudo`, `su`, `pkexec`, `doas`: PAM reads of `/etc/shadow`, name lookups,
+  logging) is reported under `helpers` and kept out of `findings`, `signals` and every check; what the launcher starts
+  (`sudo -E python3 file.py`, `sudo cat x`) is the sample's again.
 - `guest/runner.py`, `guest/decoys.py`, `guest/chain_driver.py` (pushed into the VM; stdlib only; runner/decoys run as root
   there): the runner starts Tracee (32 MB/CPU buffer), counts `Lost N events`, and runs the target as the unprivileged
   `hermes` user with that user's own `HOME`/`USER`; the driver is that target in a chain run (forks a child per final file so a re-exec only replaces the child,
@@ -611,7 +615,7 @@ never proof of harmlessness. Everything Tier 2 lives under `tier2/` (map: `tier2
 - The sample's time limit is per category (`TIMEOUT_S` in `profiles.py`: 30 s by default, up to 300 s for discovery,
   lateral movement and C2; a chain run adds its categories' limits up to 600 s; `--timeout` overrides), and the reports
   note a timed-out or truncated capture.
-- `tests/` (186 `unittest` cases, no VM) and `runs/` (git-ignored output of probe, live and stress
+- `tests/` (214 `unittest` cases, no VM) and `runs/` (git-ignored output of probe, live and stress
   runs; real sample runs write `tier2_manifest.jsonl` + `tier2_evidence/` beside the samples).
 
 Not verified, so read green results accordingly: oracle thresholds were set from the benign probes and one ELF only;

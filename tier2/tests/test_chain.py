@@ -537,6 +537,24 @@ class LogAndReport(Folder):
         self.assertTrue(any("1200 lost events" in c for c in r["caveats"]))
         self.assertTrue(any("rule layer failed" in c for c in r["caveats"]))
 
+    def test_a_launchers_own_activity_is_reported_apart_with_a_caveat(self):
+        helpers = [{"actor": "helper:sudo", "program": "sudo", "events": 267, "pids": [1407, 1409],
+                    "signals": ["file.sensitive_access.system_shadow", "network.connect_attempt"]}]
+        r = self.report(self.chain(), log=self.good_log(), result={"signals": ["privesc.exec"], "helpers": helpers,
+                                                                   "helper_signals": helpers[0]["signals"]})
+        self.assertEqual((r["schema"], r["helpers"], r["helper_signals"]), (2, helpers, helpers[0]["signals"]))
+        self.assertEqual(r["signals"], ["privesc.exec"])
+        [note] = [c for c in r["caveats"] if "`sudo` itself" in c]
+        self.assertIn("267 events", note)
+        self.assertIn("file.sensitive_access.system_shadow", note)
+        self.assertIn("counted toward no signal or check", note)
+        json.dumps(r)
+
+    def test_no_launcher_means_no_helper_caveat(self):
+        r = self.report(self.chain(), log=self.good_log(), result={"signals": [], "helpers": [], "helper_signals": []})
+        self.assertEqual(r["helpers"], [])
+        self.assertFalse([c for c in r["caveats"] if "itself" in c])
+
     def test_a_missing_log_makes_task_states_unknown_but_still_reports(self):
         r = self.report(self.chain(), log=C.parse_log(self.tmp / "missing.jsonl"), result={})
         self.assertEqual({t["state"] for t in r["tasks"]}, {"unknown"})

@@ -282,7 +282,8 @@ def _vm_run(args, guest: Guest, *, evidence: Path, push_files: list[Path], runne
             oracle = tier2_profiles.evaluate(categories, report, plan=profile)
             oracle.update(run_notes(bool(done.get("timed_out")), timeout_s, bool(result.get("evidence_truncated"))))
             (evidence / ORACLE_REPORT_NAME).write_text(json.dumps(oracle, indent=1, ensure_ascii=False))
-            result.update(signals=report["signals"], behavior_report=str(evidence / tier2_rules.REPORT_NAME),
+            result.update(signals=report["signals"], helpers=report["helpers"], helper_signals=report["helper_signals"],
+                          behavior_report=str(evidence / tier2_rules.REPORT_NAME),
                           oracle_report=str(evidence / ORACLE_REPORT_NAME), oracle_counts=oracle["counts"], notes=oracle["notes"],
                           oracle_checks={f"{c['category']}.{c['id']}": c["status"] for c in oracle["checks"]}, _oracle=oracle)
         except Exception as exc:
@@ -387,6 +388,13 @@ def _print_oracle(result: dict) -> None:
         print(f"      NOTE: {note}")
 
 
+def _print_helpers(helpers) -> None:
+    """Activity of a launcher the sample started (sudo): shown, but it is not the sample's and counts toward no check."""
+    for h in helpers or []:
+        print(f"    set aside, made by {h['program']} itself (not the sample's, counts toward no check): "
+              f"{h['events']} events, {', '.join(h['signals']) or 'no signals'}")
+
+
 def _print_chain(report: dict, path: Path) -> None:
     print(f"\n[chain] {report['headline']}")
     if len(report["problems"]) > 1:                      # one problem is already the headline
@@ -404,6 +412,7 @@ def _print_chain(report: dict, path: Path) -> None:
         print(f"    capture: {cap['events']} events, {cap['events_lost']} lost, end-of-run flush "
               f"{'done' if cap['flush_done'] else 'not confirmed'}, {cap['target_runtime_s']} s")
         print(f"    signals: {', '.join(report['signals'] or []) or 'none'}")
+        _print_helpers(report.get("helpers"))
         print(f"    categories: {', '.join(report['categories'] or [])}")
         for key, status in report["checks"].items():
             print(f"      [{status:12}] {key}")
@@ -548,11 +557,13 @@ def _run_files(args, run_dir: Path) -> None:
             print(f"    CAPTURED: exit={result.get('exit_code')}, {result.get('event_total')} events "
                   f"({result['wall_time_s']:.0f}s total)")
             print(f"    signals: {', '.join(result.get('signals') or []) or 'none'}")
+            _print_helpers(result.get("helpers"))
             _print_oracle(result)
         elif outcome == "timeout":
             timeout_count += 1
             print(f"    TIMEOUT: killed after {result.get('timeout_s')}s, {result.get('event_total')} events captured")
             print(f"    signals: {', '.join(result.get('signals') or []) or 'none'}")
+            _print_helpers(result.get("helpers"))
             _print_oracle(result)
         else:
             err_count += 1

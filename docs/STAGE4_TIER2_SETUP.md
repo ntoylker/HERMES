@@ -424,10 +424,10 @@ rules, and `tier2/profiles.py` is the category registry that switches them on pe
 [STAGE4_TIER2_CATEGORIES.md](STAGE4_TIER2_CATEGORIES.md). The registry was one of the two unbuilt halves; §6's dataset
 label (`confirmed`/`partial`/`not_observed`/`inconclusive`) still is.)*
 
-**`tier2/tests/`** — `test_rules.py` (22 tests of the base rules, from 2026-11), `test_categories.py` (75 tests of the
-rule families, decoys, registry and set-aware checks, 2026-12-04/08), `test_stress.py` and `test_orchestrator.py` (11
-tests of the load probe, time limits and evidence pull, 2026-12-08) and `test_chain.py` (78 tests of the chain run:
-entry points, readiness, driver, report, 2026-12-08): 186 `unittest` cases, no VM needed, all passing on 2026-12-08. It is
+**`tier2/tests/`** — `test_rules.py` (36 tests of the base rules, from 2026-11, and of the sudo/launcher attribution, 2026-12-08), `test_categories.py` (77 tests of the
+rule families, decoys, registry, set-aware checks and helper activity, 2026-12-04/08), `test_stress.py` and `test_orchestrator.py` (11
+tests of the load probe, time limits and evidence pull, 2026-12-08) and `test_chain.py` (80 tests of the chain run:
+entry points, readiness, driver, report, 2026-12-08) and `test_signoff.py` (10 tests of the §7 guard): 214 `unittest` cases, no VM needed, all passing on 2026-12-08. It is
 fast, and it is the right place to add a case before trusting any change to `tier2/rules.py`.
 
 **The chain run (2026-12-08).** The orchestrator's default is no longer one file per VM boot: it boots once for the whole

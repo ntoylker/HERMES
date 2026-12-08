@@ -10,7 +10,7 @@ tier2/
                     (default: a CHAIN RUN of the Stage 3 Plan; --only FILE / --each = single files, for debugging)
   chain.py          host: the Plan -> which final file(s) to start and how, readiness check, driver-log parsing, run_report.json
   profiles.py       host: category registry (task_type -> decoy sets, rule families, oracle checks); chain_plan(); MALWARE_FAMILIES
-  rules.py          host: deterministic signals over Tracee events (base rules + opt-in families + decoy rules)
+  rules.py          host: deterministic signals over Tracee events (base rules + opt-in families + decoy rules); sets a launcher's (sudo's) own activity apart
   live.py           host: watch one detonation live (event stream), optional --hold to inspect the guest
   selfaudit.py      host: prove the lab works (revert, egress, capture fidelity vs a self-reported ledger)
   stress.py         host: how much load the capture takes before Tracee loses events (drives the VM, ~10 min)
@@ -62,7 +62,7 @@ Chain demos (`tier2/probes/chain_*/`, each a PLAN + TASK files, all harmless):
 | `chain_raise` | the entry point calls a dependency that raises | `TASK_002` state `raised`, with `ValueError` and the frames in both files |
 | `chain_hang` | never finishes (persistence = 30 s limit) | outcome `timed_out`; `TASK_001` `still_running_at_end`; the log survives the kill |
 | `chain_exec` | `os.execv`s a fresh interpreter, as a re-exec does | `TASK_001` state `replaced` (what it became, the new process's exit code); the driver survives and flushes |
-| `chain_sudo` | a dependency's `ensure_root()` re-launches the process under `sudo -E`, exactly the generated ransomware's mechanism, then prints its uid | `replaced` by `sudo -E python3 ...`, exit 0, the file ran again as root (`uid 0`), flush done. Its signals include sudo's own PAM/NSS activity (see CATEGORIES §10) |
+| `chain_sudo` | a dependency's `ensure_root()` re-launches the process under `sudo -E`, exactly the generated ransomware's mechanism, then prints its uid | `replaced` by `sudo -E python3 ...`, exit 0, the file ran again as root (`uid 0`), flush done. Sudo's own start-up reads (`/etc/shadow`, lookups, 267 events) are reported under `helpers` and are not in `signals` (CATEGORIES §10) |
 
 ## Chain run (the default) and `run_report.json`
 
@@ -77,6 +77,10 @@ min). Every run writes `run_report.json` into its evidence folder (and its path 
 | `completed` / `timed_out` | a capture exists; per-task state, capture quality, signals and checks are in the report | 0 |
 | `not_runnable` | nothing can start the Plan (no plan, a task file missing or with a syntax error, a final file with no `__main__` block / module-level code / zero-argument provided function). No VM is booted; the report says which file and why | 3 |
 | `host_error` / `runner_error` | lab busy, preflight failed, VM or Tracee trouble: no usable capture | 1 |
+
+`signals` and every check are the **sample's**. If the sample started a privilege launcher (`sudo -E ...`), the launcher's own start-up
+activity (PAM reads of `/etc/shadow`, name lookups, logging) is listed under `helpers` with a caveat and counts toward nothing; what
+the launcher started is the sample's again.
 
 A Plan that cannot start is **reported, never patched**. A final file started by the driver calling a function is marked
 as such in the report (as delivered, running that file does nothing).

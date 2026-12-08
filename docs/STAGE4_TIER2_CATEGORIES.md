@@ -214,12 +214,25 @@ dependency has no result of its own. Per Plan, one VM boot (`tier2/chain.py`, `t
 * **Seen differently now**: the file runs in a child of the driver, so a process the sample starts for itself, including
   its own `sudo` re-exec, appears as a child process (`process.child_exec`, `privesc.exec`) as any sample's own
   subprocess does; before, the re-exec was invisible as the target's own first exec.
-* **A `sudo` re-exec adds signals the sample did not cause (found 2026-12-08, `chain_sudo`).** `sudo` itself opens
-  `/etc/passwd` and `/etc/shadow` (PAM and name lookups) and makes connects (the `nscd` socket, the DNS stub, its own
-  interface addresses), so a sample that merely re-launches itself under sudo shows `file.sensitive_access.system_shadow`
-  (strong), `system_user_db` and `network.connect_attempt`, and `credential_access.decoy_store_opened` can be satisfied by
-  sudo alone. The events are real and carry `comm: sudo`, but the rules do not yet separate a helper binary's own activity
-  from the sample's. This is not new (an in-process re-exec did the same), only measured now. Read those signals on a
-  re-exec'd run with that in mind; attributing events to the process that made them is the open fix.
+* **A `sudo` re-exec used to add signals the sample did not cause (found 2026-12-08 with `chain_sudo`, fixed the same day).**
+  `sudo` itself opens `/etc/passwd` and `/etc/shadow` (the PAM account check) and makes connects (the `nscd` socket, the
+  DNS stub, `/dev/log`), and the rules blamed all of it on the sample: `file.sensitive_access.system_shadow` (strong),
+  `system_user_db`, `network.connect_attempt`, and `credential_access.decoy_store_opened` could be satisfied by sudo alone.
+  The events are real and were never lost; only their owner was wrong (an in-process re-exec did the same before).
+  **Now** `rules.attribute_events` gives every event an `actor`: `sample`, or `helper:<program>` when the process that made
+  it was running a privilege launcher's own image (`sudo`, `su`, `pkexec`, `doas`, and the `unix_chkpwd` helper they start;
+  full system paths only). Events are placed by kernel timestamp on the per-process exec timeline (a forked child inherits
+  its parent's image until it execs). Helper events are analysed by the same rules but reported apart, in
+  `behavior_report.json` (`helpers`, `helper_signals`, `helper_findings`; schema 3) and `run_report.json` (`helpers`, a
+  caveat), and are in no `signals` and no check. On the recorded `chain_sudo` run: 603 events, 267 helper (pids of sudo and
+  its pre-exec child), `signals` = `privesc.exec`, `process.child_exec`, `process.interpreter_spawn`; the three sudo-only
+  signals moved to `helper_signals`.
+  What it does **not** hide: the exec of sudo itself and of what it starts (the sample asked for both, so
+  `privesc.exec` and `process.child_exec` stay), everything the started program does (`sudo -E python3 f.py` → the root
+  python is the sample; `sudo cat /etc/shadow` → `cat` is the sample), `sudo -e FILE` (sudo copies the file for the
+  sample, so it counts), a renamed or copied `sudo` (full path and process name must both match), and any event whose
+  process-name no longer says `sudo` (a lost exec event can only blame the sample, never hide its activity).
+  Limits: a launcher outside that list (a sample's own helper binary) is not recognised; the signals of a launcher that
+  does something harmful on its own (a sudo vulnerability) would be set aside, though still listed under `helpers`.
 * **Still not covered**: the oracle is still generic per category, not the Plan's own
   expectations; a single run is one observation.

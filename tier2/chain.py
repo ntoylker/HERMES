@@ -311,6 +311,13 @@ def _caveats(outcome: str, result: dict, log: dict, tasks: list[dict], chain_mod
     if result.get("rules_error"):
         notes.append(f"The rule layer failed ({result['rules_error']}): this run has no signals or checks. The raw capture "
                      "is in the evidence folder.")
+    for h in result.get("helpers") or []:
+        only = [x for x in h["signals"] if x not in (result.get("signals") or [])]
+        notes.append(f"{h['events']} events came from `{h['program']}` itself (pids {h['pids']}), the launcher the sample started, "
+                     "not from the sample. Its own start-up reads of the account files, name lookups and logging are listed under "
+                     "`helpers` and counted toward no signal or check"
+                     + (f" (it alone produced: {', '.join(only)})" if only else "")
+                     + f". What `{h['program']}` started is the sample's again.")
     lost = result.get("events_lost")
     if lost:
         notes.append(f"Tracee reported {lost} lost events: the capture is incomplete, so not_observed may be wrong.")
@@ -365,7 +372,7 @@ def run_report(*, mode: str, outcome: str, run_dir: Path, evidence_dir: Path, st
     checks = {f"{c['category']}.{c['id']}": c["status"] for c in oracle.get("checks") or []}
     counts = oracle.get("counts") or {}
     report = {
-        "schema": 1, "mode": mode, "outcome": outcome, "reason_code": reason_code, "reason": reason,
+        "schema": 2, "mode": mode, "outcome": outcome, "reason_code": reason_code, "reason": reason,
         "problems": problems or [],
         "run": {"run_dir": str(run_dir), "plan_file": (chain or {}).get("plan_file"), "plan_id": (chain or {}).get("plan_id"),
                 "evidence_dir": str(evidence_dir), "started": started.isoformat(), "finished": finished.isoformat(),
@@ -383,7 +390,8 @@ def run_report(*, mode: str, outcome: str, run_dir: Path, evidence_dir: Path, st
                     "perf_buffer_pages": result.get("perf_buffer_pages")},
         "categories": oracle.get("categories"), "category_sources": oracle.get("category_sources"),
         "decoy_sets": oracle.get("decoy_sets"), "rule_families": oracle.get("rule_families"),
-        "signals": result.get("signals"), "checks": checks, "check_counts": counts,
+        "signals": result.get("signals"), "helpers": result.get("helpers"), "helper_signals": result.get("helper_signals"),
+        "checks": checks, "check_counts": counts,
         "oracle": oracle or None,
         "caveats": _caveats(outcome, result, log, tasks, chain_mode),
         "boundary": tier2_profiles.BOUNDARY,

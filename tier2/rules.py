@@ -4,6 +4,7 @@ Pure Python over events.jsonl; no LLM, no execution, safe to run on any host.
 """
 
 import argparse
+import bisect
 import errno
 import ipaddress
 import json
@@ -54,6 +55,106 @@ def load_events(path: Path) -> list[dict]:
                            "comm": raw.get("processName"), "uid": raw.get("userId"),
                            "ret": raw.get("returnValue"), "args": _args(raw)})
     return events
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Who made an event. The capture is one process tree and the rules below read all of it as "the sample's behaviour".
+# That is wrong for a privilege launcher the sample asks for: `sudo` (also su, pkexec, doas), on its own start-up and
+# before it hands over to the command it was asked to run, reads /etc/passwd and /etc/shadow (the PAM account check),
+# looks names up (DNS stub, nscd) and logs to /dev/log. Those events are real and stay in the report under `helpers`,
+# but they are the launcher's, not the sample's, so they are kept out of the sample's findings and out of every check.
+# Everything the launcher *starts* (the root python of `sudo -E python3 file.py`, the `cat` of `sudo cat file`) is the
+# sample's again: only events made by the launcher's own image are set aside, and only while that image is running.
+# --------------------------------------------------------------------------------------------------------------
+SAMPLE = "sample"
+PRIVILEGE_LAUNCHERS = {"/usr/bin/sudo", "/bin/sudo", "/usr/bin/su", "/bin/su", "/usr/bin/pkexec", "/bin/pkexec",
+                       "/usr/bin/doas", "/bin/doas"}
+LAUNCHER_PAM_HELPERS = {"/sbin/unix_chkpwd", "/usr/sbin/unix_chkpwd"}   # a launcher's password-check helper, only when it started it
+_SUDO_VALUE_OPTS = set("ughpCDRrTtU")                                   # short sudo options that take the next argument
+_SUDO_LONG_VALUE_OPTS = {"--user", "--group", "--host", "--prompt", "--chdir", "--role", "--type", "--close-from",
+                         "--other-user", "--command-timeout", "--chroot", "--login-class"}
+_MAX_PARENT_DEPTH = 16
+
+
+def _exec_path(ev: dict) -> str:
+    return ev["args"].get("pathname") or ev["args"].get("cmdpath") or ""
+
+
+def _sudo_edits(argv) -> bool:
+    """`sudo -e FILE` (sudoedit) is sudo itself opening and copying the file as root for the sample: that is the sample's
+    doing, not start-up noise, so such a run is never set aside."""
+    args = iter([str(a) for a in argv or []][1:])
+    for a in args:
+        if a == "--edit":
+            return True
+        if not a.startswith("-") or a == "--":
+            return False
+        if a in _SUDO_LONG_VALUE_OPTS:
+            next(args, None)
+        elif not a.startswith("--"):
+            if "e" in a[1:]:
+                return True
+            if a[-1] in _SUDO_VALUE_OPTS:
+                next(args, None)
+    return False
+
+
+def attribute_events(events: list[dict]) -> None:
+    """Sets ev["actor"] on every event: "sample", or "helper:<program>" when the event was made by a privilege launcher's own
+    process. The exec timeline is built from sched_process_exec (kernel timestamps; the stream's line order interleaves CPUs).
+    An event belongs to the image its process was running just before it; a forked child that has not exec'd yet inherits its
+    parent's image. The launcher must also be what the event's own process name says (a lost exec event can then only blame
+    the sample, never hide its activity)."""
+    key = lambda e: (e["ts"] or 0, e["line"])                      # noqa: E731
+    execs: dict[int, list] = {}
+    first: dict[int, tuple] = {}                                   # pid -> (key of its first event, parent pid)
+    for ev in events:
+        k = key(ev)
+        if ev["pid"] not in first or k < first[ev["pid"]][0]:
+            first[ev["pid"]] = (k, ev["ppid"])
+        if ev["name"] == "sched_process_exec":
+            execs.setdefault(ev["pid"], []).append(ev)
+    keys: dict[int, list] = {}
+    for pid, lst in execs.items():
+        lst.sort(key=key)
+        keys[pid] = [key(x) for x in lst]
+
+    def image_before(pid, k, depth=0):
+        lst = execs.get(pid)
+        if lst:
+            i = bisect.bisect_left(keys[pid], k)                    # execs strictly before k (an exec is not its own past)
+            if i:
+                return lst[i - 1]
+        if depth < _MAX_PARENT_DEPTH and pid in first:
+            return image_before(first[pid][1], first[pid][0], depth + 1)
+        return None
+
+    memo: dict[int, str | None] = {}
+
+    def launcher(x):
+        """The launcher this exec belongs to (its basename; a password-check helper belongs to the launcher that started it), or None."""
+        if id(x) not in memo:
+            path, name = _exec_path(x), None
+            if path in PRIVILEGE_LAUNCHERS:
+                argv = x["args"].get("argv") or []
+                if not (os.path.basename(path) == "sudo" and _sudo_edits(argv if not isinstance(argv, str) else [argv])):
+                    name = os.path.basename(path)
+            elif path in LAUNCHER_PAM_HELPERS:
+                caller = image_before(x["pid"], key(x))
+                name = launcher(caller) if caller is not None else None          # reported under the launcher that started it
+            memo[id(x)] = name
+        return memo[id(x)]
+
+    for ev in events:
+        ev["actor"] = SAMPLE
+        if ev["name"] == "sched_process_exec":
+            # an exec is what the caller asked for, whatever the caller was; only a launcher's password-check helper is not
+            name = launcher(ev) if _exec_path(ev) in LAUNCHER_PAM_HELPERS else None
+        else:
+            img = image_before(ev["pid"], key(ev))
+            name = launcher(img) if img is not None and ev["comm"] == os.path.basename(_exec_path(img))[:15] else None
+        if name:
+            ev["actor"] = f"helper:{name}"
 
 
 def _errno_name(ret: int) -> str:
@@ -692,25 +793,51 @@ RULES = [rule_sensitive_file_access, rule_network_connect_attempts, rule_child_p
 
 def analyze_events(events: list[dict], target: str | None = None, families=None, decoy: dict | None = None) -> dict:
     """families=None -> base rules only (the original behaviour). Pass family names (see RULE_FAMILIES), or
-    ALL_FAMILIES for an unclassified sample. `decoy` = parsed decoy_after.json, if the run seeded decoys."""
+    ALL_FAMILIES for an unclassified sample. `decoy` = parsed decoy_after.json, if the run seeded decoys.
+
+    Events made by a privilege launcher's own process (sudo's start-up reads and lookups, see attribute_events) are analysed
+    separately: they are listed under `helpers` / `helper_findings` and are not in `findings` or `signals`, so no check can be
+    satisfied by them."""
     root_pid = events[0]["pid"] if events else None  # first event of a tree-scoped capture = the target root
     fams = list(dict.fromkeys(families or ()))
     unknown = [f for f in fams if f not in RULE_FAMILIES]
     if unknown:
         raise ValueError(f"unknown rule families {unknown}; known: {sorted(RULE_FAMILIES)}")
-    findings = []
-    for rule in RULES:
-        findings.extend(rule(events, root_pid))
-    for fam in fams:
-        for rule in RULE_FAMILIES[fam]:
-            findings.extend(rule(events, root_pid))
+    attribute_events(events)
+    by_actor: dict[str, list] = {}
+    for ev in events:
+        by_actor.setdefault(ev["actor"], []).append(ev)
+
+    def run_rules(evs: list[dict], actor: str) -> list[dict]:
+        out = []
+        for rule in RULES:
+            out.extend(rule(evs, root_pid))
+        for fam in fams:
+            for rule in RULE_FAMILIES[fam]:
+                out.extend(rule(evs, root_pid))
+        for f in out:
+            f["actor"] = actor
+        return out
+
+    findings = run_rules(by_actor.pop(SAMPLE, []), SAMPLE)
     if decoy:
-        findings.extend(rule_decoys(decoy))
+        for f in rule_decoys(decoy):
+            f["actor"] = SAMPLE          # a planted-file diff is the guest's state afterwards, not a process's act
+            findings.append(f)
+    helpers, helper_findings = [], []
+    for actor in sorted(by_actor):
+        fs = run_rules(by_actor[actor], actor)
+        helper_findings.extend(fs)
+        helpers.append({"actor": actor, "program": actor.split(":", 1)[1], "events": len(by_actor[actor]),
+                        "pids": sorted({e["pid"] for e in by_actor[actor]}),
+                        "signals": sorted({f["rule_id"] for f in fs})})
     return {
-        "schema": 2, "target": target, "root_pid": root_pid, "event_total": len(events),
+        "schema": 3, "target": target, "root_pid": root_pid, "event_total": len(events),
         "families": fams, "decoys_scanned": bool(decoy),
         "signals": sorted({f["rule_id"] for f in findings}),
         "findings": findings,
+        "helpers": helpers, "helper_signals": sorted({f["rule_id"] for f in helper_findings}),
+        "helper_findings": helper_findings,
         "note": "Observed signals in a sealed lab; not a capability label and not evidence of field efficacy.",
     }
 
@@ -757,6 +884,9 @@ def main() -> None:
     print(f"{report['target']}: {report['event_total']} events, signals: {', '.join(report['signals']) or 'none'}")
     for f in report["findings"]:
         print(f"  [{f['rule_id']}] {f['description']}  x{f['count']}  hints={f['attack_hints']}")
+    for h in report["helpers"]:
+        print(f"  helper {h['program']} (pids {h['pids']}, {h['events']} events, not counted as the sample's): "
+              f"{', '.join(h['signals']) or 'no signals'}")
 
 
 if __name__ == "__main__":
