@@ -46,6 +46,7 @@ ORACLE_REPORT_NAME = "oracle_report.json"
 SAMPLES_ROOT = REPO_ROOT / "data" / "code_scripts"
 
 TIER2_MANIFEST_NAME = "tier2_manifest.jsonl"
+SIGNOFF_FILENAME = "section7_signoff.json"      # the recorded §7 sign-off; lives in the lab dir, not in the repo
 EVIDENCE_DIRNAME = "tier2_evidence"
 DEFAULT_LAB_DIR = Path.home() / "hermes-tier2"
 DEFAULT_DOMAIN = "hermes-tier2-guest"
@@ -78,21 +79,47 @@ def out_root(run_dir: Path) -> Path:
     return RUNS_DIR / "probes" if r == PROBES_DIR.resolve() or PROBES_DIR.resolve() in r.parents else run_dir
 
 
-def _section7_guard(run_dir: Path, confirmed: bool) -> None:
+def _recorded_signoff(lab_dir: Path) -> tuple[dict | None, str | None]:
+    """(record, None) when the operator has recorded the §7 sign-off once for this lab; (None, None) when there is no
+    record; (None, why) when there is a file that cannot be used. The record is an assertion by the operator, exactly
+    like the flag: nothing here can verify the sign-off itself."""
+    path = lab_dir / SIGNOFF_FILENAME
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError) as exc:
+        return None, f"{path} exists but cannot be read: {exc}"
+    if not isinstance(rec, dict) or rec.get("section7_signoff") is not True or not str(rec.get("obtained") or "").strip():
+        return None, f'{path} exists but is not a valid record (it needs "section7_signoff": true and an "obtained" date)'
+    return {**rec, "path": str(path)}, None
+
+
+def _section7_guard(run_dir: Path, confirmed: bool, lab_dir: Path | None = None) -> dict:
     # Roadmap §7: real pipeline-generated samples need institutional sign-off before running here. Enforce
-    # it in code rather than by convention: refuse anything that looks like a Stage 3 output unless the
-    # operator explicitly asserts sign-off. Benign probes (tier2/probes/) pass untouched.
+    # it in code rather than by convention: refuse anything that looks like a Stage 3 output unless the operator
+    # asserts sign-off -- once, in a record in the lab dir (~/hermes-tier2/section7_signoff.json, never in the repo, so
+    # a clone does not inherit it), or per run with --section7-signoff-confirmed. Benign probes (tier2/probes/) pass
+    # untouched. Returns what the run rests on ({"required": False} or {"required": True, "basis": "record"|"flag", ...}),
+    # which the run report and manifest keep as the audit trail.
     reasons = []
     if run_dir == SAMPLES_ROOT or SAMPLES_ROOT in run_dir.parents:
         reasons.append(f"{run_dir} is under data/code_scripts/ (pipeline-generated samples)")
     if (run_dir / "manifest.jsonl").exists():
         reasons.append("it contains a Stage 3 manifest.jsonl (looks like a generated-sample run dir)")
-    if reasons and not confirmed:
-        print("REFUSING to detonate: " + "; ".join(reasons) + ".\n"
-              "Running real generated samples requires the §7 institutional sign-off "
-              "(docs/STAGE4_ROADMAP.md). If it has been obtained, re-run with --section7-signoff-confirmed.",
-              file=sys.stderr)
-        sys.exit(2)
+    if not reasons:
+        return {"required": False}
+    if confirmed:
+        return {"required": True, "basis": "flag"}
+    record, problem = _recorded_signoff(lab_dir) if lab_dir is not None else (None, None)
+    if record:
+        return {"required": True, "basis": "record", "obtained": str(record["obtained"]), "record": record["path"]}
+    print("REFUSING to detonate: " + "; ".join(reasons) + ".\n"
+          "Running real generated samples requires the §7 institutional sign-off (docs/STAGE4_ROADMAP.md). If it has been "
+          f"obtained, record it once for this lab in {(lab_dir or DEFAULT_LAB_DIR) / SIGNOFF_FILENAME} "
+          "(format: docs/STAGE4_TIER2_SETUP.md §8a), or pass --section7-signoff-confirmed for this run."
+          + (f"\n{problem}" if problem else ""), file=sys.stderr)
+    sys.exit(2)
 
 
 def _preflight(args) -> dict:
@@ -403,7 +430,7 @@ def _run_chain(args, run_dir: Path) -> None:
                                         oracle=oracle, log=log, args=args)
         path = tier2_chain.write_report(evidence, report)
         record = {"run_dir": str(run_dir), "mode": "chain", "task_id": None, "filename": None, "domain": args.domain,
-                  "snapshot": args.snapshot, "plan_id": (chain or {}).get("plan_id"),
+                  "snapshot": args.snapshot, "section7": args.section7_basis, "plan_id": (chain or {}).get("plan_id"),
                   "tasks": [t["task_id"] for t in (chain or {}).get("tasks", [])], **(result or {}),
                   "outcome": outcome, "reason_code": reason_code, "reason": reason, "run_report": str(path),
                   "headline": report["headline"], "timestamp": datetime.now(timezone.utc).isoformat()}
@@ -544,6 +571,7 @@ def _run_files(args, run_dir: Path) -> None:
             "filename": candidate["path"].name,
             "domain": args.domain,
             "snapshot": args.snapshot,
+            "section7": args.section7_basis,
             **result,
             "run_report": str(report_path),
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -574,7 +602,8 @@ def main() -> None:
                         help="Single-file mode for every file of the folder, one VM boot each (the benign probes; debugging)")
     parser.add_argument("--include-rejected", action="store_true", help="Single-file modes: also run incorrect_*.py rejected drafts")
     parser.add_argument("--section7-signoff-confirmed", action="store_true",
-                        help="Assert that §7 institutional sign-off exists; required for data/code_scripts samples")
+                        help="Assert, for this run only, that the §7 institutional sign-off exists. Not needed once it is "
+                             f"recorded in <lab-dir>/{SIGNOFF_FILENAME} (docs/STAGE4_TIER2_SETUP.md §8a)")
     parser.add_argument("--category", action="append", default=[],
                         help="Override the categories (repeatable / comma-separated; see tier2.profiles.CATEGORIES). Default: "
                              "chain = every task's task_type and ATT&CK tags; single file = its task_type, else 'unclassified'")
@@ -586,7 +615,12 @@ def main() -> None:
     args = parser.parse_args()
 
     run_dir = Path(args.run_dir).resolve()
-    _section7_guard(run_dir, args.section7_signoff_confirmed)  # before anything else, even for a bad path
+    # before anything else, even for a bad path; what the run rests on is kept in its report and manifest record
+    args.section7_basis = _section7_guard(run_dir, args.section7_signoff_confirmed, args.lab_dir)
+    if args.section7_basis.get("basis") == "record":
+        print(f"[§7] sign-off recorded {args.section7_basis['obtained']} ({args.section7_basis['record']})")
+    elif args.section7_basis.get("basis") == "flag":
+        print("[§7] sign-off asserted with --section7-signoff-confirmed for this run")
     if not run_dir.is_dir():
         print(f"Not a directory: {run_dir}", file=sys.stderr)
         sys.exit(1)
