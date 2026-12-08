@@ -418,7 +418,9 @@ now lives in the dedicated companion doc, [STAGE4_TIER2_SETUP.md](STAGE4_TIER2_S
   family armed, the final file(s) started once through an in-guest driver, checks from every task's `task_type` and ATT&CK
   tags, and a `run_report.json` for every outcome (`completed`, `timed_out`, `not_runnable` with the reason, `host_error`,
   `runner_error`) — the input for the planned LLM-judge and Stage 3 repair loop. Found on the way: arming from a task's
-  own label missed decoys and checks its dependencies needed, and three decoy checks accepted a hit from the wrong decoy
-  set (fixed; `STAGE4_TIER2_CATEGORIES.md` §7, §10). Still no §6 verdict, and the oracle is still generic per category.
+  own label missed decoys and checks its dependencies needed, three decoy checks accepted a hit from the wrong decoy
+  set, and a sample that re-launches itself under `sudo -E` was blamed for sudo's own start-up activity (PAM reads of
+  `/etc/shadow`, name lookups), which is now reported apart under `helpers` (all fixed; `STAGE4_TIER2_CATEGORIES.md` §7, §10).
+  Still no §6 verdict, and the oracle is still generic per category.
 - **Layout:** everything Tier 2 now lives in the `tier2/` package (`tier2/README.md`); `run_tier2_vm_sandbox.py` remains
   as a thin wrapper for the old command.

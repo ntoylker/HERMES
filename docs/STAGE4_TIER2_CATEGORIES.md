@@ -18,7 +18,7 @@ emits a verdict: the output is "this check was / was not observed", with the bou
 | `tier2/guest/runner.py` / `tier2/orchestrator.py` | guest / host | Wiring: `--decoy-sets`, `--category`, `--no-decoys`; writes `behavior_report.json`, `oracle_report.json` and `run_report.json` per run. |
 | `tier2/chain.py` / `tier2/guest/chain_driver.py` | host / guest | The chain run (§10): which final file(s) of a Plan to start and how, the not-runnable verdict, the in-guest driver and its log, `run_report.json`. |
 | `tier2/live.py`, `tier2/selfaudit.py` | host | Live event viewer; lab self-audit (revert, egress, capture fidelity vs a self-reported ledger). Layout + commands: `tier2/README.md`. |
-| `tier2/tests/test_categories.py` | host, no VM | 75 tests (plus 22 in `tier2/tests/test_rules.py`, 6 in `test_stress.py`, 5 in `test_orchestrator.py` and 78 in `test_chain.py`). |
+| `tier2/tests/test_categories.py` | host, no VM | 77 tests (plus 36 in `tier2/tests/test_rules.py`, 6 in `test_stress.py`, 5 in `test_orchestrator.py`, 80 in `test_chain.py` and 10 in `test_signoff.py`: 214 in all). |
 | `tier2/probes/probe_decoy_{impact,credentials,persistence}.py` | guest | Benign **known-bad controls**, one per oracle. `probe_clean_control.py` is the shared known-good; `probe_ledger.py` is the capture-fidelity probe. |
 
 **This is the flow for one file on its own (`--only` / `--each`).** The default is a chain run of the whole Plan, which arms
