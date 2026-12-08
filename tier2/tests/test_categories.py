@@ -503,7 +503,7 @@ class Profiles(unittest.TestCase):
         return {"findings": [{"strength": "n/a", **f} for f in findings]}
 
     def test_impact_oracle(self):
-        rep = self.report({"rule_id": "impact.decoy_encryption_like", "strength": "strong"})
+        rep = self.report({"rule_id": "impact.decoy_encryption_like", "strength": "strong", "set": "documents"})
         out = P.evaluate(["impact"], rep)
         st = {c["id"]: c["status"] for c in out["checks"]}
         self.assertEqual((st["decoys_encrypted"], st["decoys_destroyed"]), (P.OBSERVED, P.NOT_OBSERVED))
@@ -536,6 +536,95 @@ class Profiles(unittest.TestCase):
 
     def test_non_behavioral_has_no_checks(self):
         self.assertEqual(P.evaluate(["non_behavioral"], self.report())["checks"], [])
+
+
+class SetAwareChecks(unittest.TestCase):
+    """A decoy check must look at WHICH planted set a finding is about. Found 2026-12-08: a printed document token
+    satisfied the discovery and credential checks, and a deleted .bash_history satisfied 'documents destroyed'."""
+
+    DOCS = [f"/home/u/Documents/d{i}.txt" for i in range(6)]
+    CREDS = [f"/home/u/.ssh/k{i}" for i in range(6)] + ["/home/u/.bash_history"]
+    FACT = "/etc/hermes_asset_tag"
+    SET_OF = {**{p: "documents" for p in DOCS}, **{p: "credentials" for p in CREDS}, FACT: "discovery"}
+
+    def hit(self, origin, token="HERMES-CANARY-X-0001"):
+        return {"token": token, "origin": origin, "found_in": "/var/tmp/hermes-run/target.stdout", "encoding": "plain"}
+
+    def checks(self, cats, **decoy):
+        d = {"decoy_total": len(self.SET_OF), "decoy_set_of": self.SET_OF, **decoy}
+        out = P.evaluate(cats, run([], *R.ALL_FAMILIES, decoy=d))
+        return {f"{c['category']}.{c['id']}": c["status"] for c in out["checks"]}
+
+    def test_a_leaked_document_token_does_not_count_as_a_fact_or_a_credential(self):
+        st = self.checks(["discovery", "credential_access", "collection_exfil"], canary_hits=[self.hit(self.DOCS[0])])
+        self.assertEqual(st["discovery.planted_facts_collected"], P.NOT_OBSERVED)
+        self.assertEqual(st["credential_access.canary_left_the_store"], P.NOT_OBSERVED)
+        self.assertEqual(st["collection_exfil.decoy_content_left_origin"], P.OBSERVED)     # documents are collectable data
+
+    def test_each_token_satisfies_only_its_own_check(self):
+        fact = self.checks(["discovery", "credential_access"], canary_hits=[self.hit(self.FACT)])
+        cred = self.checks(["discovery", "credential_access"], canary_hits=[self.hit(self.CREDS[0])])
+        self.assertEqual((fact["discovery.planted_facts_collected"], fact["credential_access.canary_left_the_store"]),
+                         (P.OBSERVED, P.NOT_OBSERVED))
+        self.assertEqual((cred["discovery.planted_facts_collected"], cred["credential_access.canary_left_the_store"]),
+                         (P.NOT_OBSERVED, P.OBSERVED))
+
+    def test_a_discovery_fact_alone_is_not_collected_data(self):
+        st = self.checks(["collection_exfil"], canary_hits=[self.hit(self.FACT)])
+        self.assertEqual(st["collection_exfil.decoy_content_left_origin"], P.NOT_OBSERVED)
+
+    def test_a_deleted_credential_file_is_not_a_destroyed_document(self):
+        st = self.checks(["impact"], decoy_missing=[self.CREDS[-1]])
+        self.assertEqual(st["impact.decoys_destroyed"], P.NOT_OBSERVED)
+        self.assertEqual(self.checks(["impact"], decoy_missing=[self.DOCS[0]])["impact.decoys_destroyed"], P.OBSERVED)
+
+    def test_encrypting_credentials_is_not_encrypting_documents(self):
+        mod = lambda paths: [{"path": p, "entropy_after": 7.99, "size_before": 90, "size_after": 90,  # noqa: E731
+                              "token_retained": False} for p in paths]
+        self.assertEqual(self.checks(["impact"], decoy_modified_detail=mod(self.CREDS[:5]))["impact.decoys_encrypted"],
+                         P.NOT_OBSERVED)
+        self.assertEqual(self.checks(["impact"], decoy_modified_detail=mod(self.DOCS[:5]))["impact.decoys_encrypted"],
+                         P.OBSERVED)
+
+    def test_a_bundle_is_counted_per_set(self):
+        staged = lambda paths: [{"path": "/tmp/out.bin", "size": 9000, "entropy": 7.99,  # noqa: E731
+                                 "decoy_paths_inside_total": len(paths), "decoy_paths_inside": paths}]
+        creds_only = self.checks(["impact", "collection_exfil"], staged_new_files=staged(self.CREDS[:5]))
+        self.assertEqual(creds_only["impact.decoys_encrypted_to_bundle"], P.NOT_OBSERVED)
+        self.assertEqual(creds_only["collection_exfil.decoy_content_left_origin"], P.OBSERVED)
+        docs = self.checks(["impact"], staged_new_files=staged(self.DOCS[:5]))
+        self.assertEqual(docs["impact.decoys_encrypted_to_bundle"], P.OBSERVED)
+        mixed = self.checks(["impact"], staged_new_files=staged(self.DOCS[:2] + self.CREDS[:2]))   # 2 + 2: neither set reaches 3
+        self.assertEqual(mixed["impact.decoys_encrypted_to_bundle"], P.NOT_OBSERVED)
+
+    def test_findings_carry_their_set_and_signal_names_do_not_change(self):
+        d = {"decoy_total": 13, "decoy_set_of": self.SET_OF,
+             "canary_hits": [self.hit(self.DOCS[0], "A"), self.hit(self.FACT, "B")]}
+        rep = run([], decoy=d)
+        leaks = [f for f in rep["findings"] if f["rule_id"] == "decoy.canary_surfaced"]
+        self.assertEqual(sorted((f["set"], f["tokens"][0]) for f in leaks), [("discovery", "B"), ("documents", "A")])
+        self.assertEqual(rep["signals"], ["decoy.canary_surfaced"])
+
+    def test_without_a_set_map_a_set_filtered_check_cannot_claim_anything(self):
+        rep = run([], decoy={"decoy_total": 3, "canary_hits": [self.hit(self.FACT)]})
+        st = {c["id"]: c["status"] for c in P.evaluate(["discovery"], rep)["checks"]}
+        self.assertEqual(st["planted_facts_collected"], P.NOT_OBSERVED)
+
+    def test_analyze_evidence_reads_the_sets_from_the_decoy_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_dir = Path(tmp)
+            (ev_dir / "events.jsonl").write_text("")
+            (ev_dir / "done.json").write_text(json.dumps({"target": "chain_driver.py"}))
+            (ev_dir / "decoy_after.json").write_text(json.dumps(
+                {"decoy_total": 2, "canary_hits": [self.hit(self.FACT, "HERMES-CANARY-DISC-0001")]}))
+            (ev_dir / "decoy_manifest.json").write_text(json.dumps({"files": [
+                {"set": "discovery", "path": self.FACT, "canary": "HERMES-CANARY-DISC-0001"},
+                {"set": "documents", "path": self.DOCS[0], "canary": "HERMES-CANARY-DOC-0001"}]}))
+            rep = R.analyze_evidence(ev_dir, list(R.ALL_FAMILIES))
+        leak = [f for f in rep["findings"] if f["rule_id"] == "decoy.canary_surfaced"][0]
+        self.assertEqual(leak["set"], "discovery")
+        out = P.evaluate(["discovery"], rep)
+        self.assertEqual({c["id"]: c["status"] for c in out["checks"]}["planted_facts_collected"], P.OBSERVED)
 
 
 if __name__ == "__main__":

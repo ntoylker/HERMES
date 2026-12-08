@@ -24,7 +24,8 @@ _STRENGTH_RANK = {"n/a": 0, "weak": 1, "medium": 2, "strong": 3}
 def _check(cid, description, any_of=(), role="primary", where=None, where_not=None, min_strength=None,
            min_distinct=1, untestable=None):
     """One oracle check. `any_of` entries are rule_ids (trailing '*' = prefix match). `where` / `where_not` filter on
-    attributes of a finding (e.g. dst_scope). `untestable` = reason the guest cannot exhibit this yet."""
+    attributes of a finding (e.g. dst_scope; `set` = which decoy set a planted-file finding is about -- a check that
+    wants credentials must not be satisfied by a leaked document). `untestable` = reason the guest cannot exhibit this yet."""
     return {"id": cid, "description": description, "any_of": list(any_of), "role": role, "where": where or {},
             "where_not": where_not or {}, "min_strength": min_strength, "min_distinct": min_distinct,
             "untestable": untestable}
@@ -40,8 +41,8 @@ CATEGORIES = {
             _check("decoy_store_opened", "a planted credential store / key / shadow file was opened",
                    ["file.sensitive_access.private_key", "file.sensitive_access.credential_store_file",
                     "file.sensitive_access.system_shadow"]),
-            _check("canary_left_the_store", "a planted canary token surfaced outside its decoy file (stdout, staged file...)",
-                   ["decoy.canary_surfaced"], role="primary"),
+            _check("canary_left_the_store", "a planted credential canary token surfaced outside its decoy file (stdout, "
+                   "staged file...)", ["decoy.canary_surfaced"], role="primary", where={"set": ["credentials"]}),
             _check("process_memory_swept", "other processes' /proc/<pid>/mem opened", ["credential_access.foreign_proc_mem"],
                    role="supporting"),
         ],
@@ -56,7 +57,7 @@ CATEGORIES = {
             _check("recon_breadth", "two or more distinct reconnaissance observations (system/user/network/process/file/peer)",
                    ["discovery.*"], min_distinct=2),
             _check("planted_facts_collected", "a planted asset-tag canary surfaced in the sample's output or staged files",
-                   ["decoy.canary_surfaced"], role="supporting"),
+                   ["decoy.canary_surfaced"], role="supporting", where={"set": ["discovery"]}),
         ],
         "limits": "Each recon observation is weak on its own (ordinary programs read these too); breadth is what counts.",
     },
@@ -67,12 +68,12 @@ CATEGORIES = {
         "rule_families": ["impact", "discovery", "signatures"],
         "checks": [
             _check("decoys_encrypted", "planted documents were rewritten as high-entropy data (original content gone)",
-                   ["impact.decoy_encryption_like"]),
+                   ["impact.decoy_encryption_like"], where={"set": ["documents"]}),
             _check("decoys_destroyed", "planted documents were overwritten with low-entropy filler, emptied or deleted",
-                   ["impact.decoy_overwritten", "decoy.files_missing"]),
+                   ["impact.decoy_overwritten", "decoy.files_missing"], where={"set": ["documents"]}),
             _check("decoys_encrypted_to_bundle", "planted documents were encrypted into a separate output file "
                    "(originals left intact -- the non-destructive 'encrypt a copy' shape)",
-                   ["collection.decoy_encrypted_bundle"]),
+                   ["collection.decoy_encrypted_bundle"], where={"set": ["documents"]}),
             _check("replace_shape_in_syscalls", "syscall capture shows the write-then-replace / extension-rename / note pattern",
                    ["impact.write_then_replace", "impact.extension_rename", "impact.ransom_note",
                     "decoy.ransom_note_like_file"], role="supporting"),
@@ -136,11 +137,12 @@ CATEGORIES = {
         "decoy_sets": ["documents", "credentials"],
         "rule_families": ["lateral_collection", "c2", "discovery", "signatures"],
         "checks": [
-            _check("decoy_content_left_origin", "planted data was collected: a canary token surfaced in staged output / stdout, "
-                   "or decoys were encrypted into an output bundle",
-                   ["decoy.canary_surfaced", "collection.decoy_encrypted_bundle"]),
+            _check("decoy_content_left_origin", "planted data was collected: a document or credential canary token surfaced in "
+                   "staged output / stdout, or decoys were encrypted into an output bundle",
+                   ["decoy.canary_surfaced", "collection.decoy_encrypted_bundle"], where={"set": ["documents", "credentials"]}),
             _check("decoy_paths_enumerated_in_output", "an output file lists planted file paths in clear (enumeration, "
-                   "not proof that any content was taken)", ["collection.decoy_paths_in_output"], role="supporting"),
+                   "not proof that any content was taken)", ["collection.decoy_paths_in_output"], role="supporting",
+                   where={"set": ["documents", "credentials"]}),
             _check("archive_or_staging_activity", "archiver tool run or staging-named scratch file written",
                    ["collection.archive_tool", "collection.staging_write"], role="supporting"),
             _check("outbound_transfer_attempt", "transfer tool run or off-loopback connect attempt",

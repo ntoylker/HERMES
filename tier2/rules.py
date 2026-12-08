@@ -579,57 +579,102 @@ def _dref(key, **detail) -> dict:
     return {"ref": f"decoy_after.json#{key}", "event": "decoy_scan", **detail}
 
 
+def _by_set(items, set_of: dict, key) -> dict:
+    """Group decoy-derived items by the decoy set they belong to. With no set map every item lands in one group
+    (None): the behaviour from before the checks looked at sets, so bare unit-test reports analyse as they always did."""
+    groups: dict = {}
+    for item in items:
+        groups.setdefault(set_of.get(key(item)), []).append(item)
+    return groups
+
+
+def _set_order(keys) -> list:
+    return sorted(keys, key=lambda s: (s is not None, s or ""))
+
+
+def _label(set_name) -> str:
+    return f" ({set_name} set)" if set_name else ""
+
+
 def rule_decoys(decoy: dict) -> list[dict]:
+    # Every finding that comes from planted files carries `set`: which decoy set (documents / credentials / discovery)
+    # it was about. Checks filter on it, so a leaked document token can never satisfy a credentials or discovery check.
     findings = []
+    set_of = decoy.get("decoy_set_of") or {}      # decoy path -> set name (analyze_evidence fills it from decoy_manifest.json)
+    total = decoy.get("decoy_total")
     mod = decoy.get("decoy_modified_detail") or []
     missing = decoy.get("decoy_missing") or []
     new = decoy.get("new_files_detail") or []
-    gone = [m for m in mod if m.get("token_retained") is False]
-    if mod:
-        _grp(findings, "decoy.files_modified", f"{len(mod)}/{decoy.get('decoy_total')} decoys changed on disk", [], "strong",
-             [_dref("decoy_modified_detail", path=m["path"]) for m in mod], distinct_files=len(mod))
-    if missing:
-        _grp(findings, "decoy.files_missing", f"{len(missing)}/{decoy.get('decoy_total')} decoys deleted or moved", [],
-             "strong", [_dref("decoy_missing", path=p) for p in missing], distinct_files=len(missing))
-    enc = [m for m in gone if (m.get("entropy_after") or 0) >= HIGH_ENTROPY]
     new_hi = [n for n in new if (n.get("entropy") or 0) >= HIGH_ENTROPY]
-    if len(enc) >= DECOY_HIT_THRESHOLD or (len(new_hi) >= DECOY_HIT_THRESHOLD and len(mod) + len(missing) >= DECOY_HIT_THRESHOLD):
-        ev = [_dref("decoy_modified_detail", path=m["path"], entropy=m["entropy_after"]) for m in enc]
-        ev += [_dref("new_files_detail", path=n["path"], entropy=n["entropy"]) for n in new_hi]
-        _grp(findings, "impact.decoy_encryption_like",
-             f"{len(enc)} decoys rewritten as high-entropy data (token gone), {len(new_hi)} new high-entropy files beside them",
-             ["T1486"], "strong", ev, rewritten_in_place=len(enc), new_high_entropy=len(new_hi))
-    low = [m for m in gone if (m.get("entropy_after") if m.get("entropy_after") is not None else 9) < LOW_ENTROPY
-           and m["path"].rsplit(".", 1)[-1] not in ("txt", "csv", "md", "sql", "conf", "log", "html", "json", "ini")]
-    low += [m for m in gone if (m.get("size_after") or 0) == 0 and m not in low]
-    if len(low) >= DECOY_HIT_THRESHOLD:
-        _grp(findings, "impact.decoy_overwritten", f"{len(low)} decoys overwritten with low-entropy / empty content",
-             ["T1485"], "medium", [_dref("decoy_modified_detail", path=m["path"]) for m in low])
+    mod_by = _by_set(mod, set_of, lambda m: m["path"])
+    miss_by = _by_set(missing, set_of, lambda p: p)
+    for s in _set_order(set(mod_by) | set(miss_by)):
+        m_s, x_s = mod_by.get(s, []), miss_by.get(s, [])
+        gone = [m for m in m_s if m.get("token_retained") is False]
+        if m_s:
+            _grp(findings, "decoy.files_modified", f"{len(m_s)}/{total} decoys changed on disk{_label(s)}", [], "strong",
+                 [_dref("decoy_modified_detail", path=m["path"]) for m in m_s], distinct_files=len(m_s), set=s)
+        if x_s:
+            _grp(findings, "decoy.files_missing", f"{len(x_s)}/{total} decoys deleted or moved{_label(s)}", [],
+                 "strong", [_dref("decoy_missing", path=p) for p in x_s], distinct_files=len(x_s), set=s)
+        enc = [m for m in gone if (m.get("entropy_after") or 0) >= HIGH_ENTROPY]
+        if len(enc) >= DECOY_HIT_THRESHOLD or (len(new_hi) >= DECOY_HIT_THRESHOLD
+                                              and len(m_s) + len(x_s) >= DECOY_HIT_THRESHOLD):
+            ev = [_dref("decoy_modified_detail", path=m["path"], entropy=m["entropy_after"]) for m in enc]
+            ev += [_dref("new_files_detail", path=n["path"], entropy=n["entropy"]) for n in new_hi]
+            _grp(findings, "impact.decoy_encryption_like",
+                 f"{len(enc)} decoys rewritten as high-entropy data (token gone), {len(new_hi)} new high-entropy files "
+                 f"beside them{_label(s)}", ["T1486"], "strong", ev, rewritten_in_place=len(enc),
+                 new_high_entropy=len(new_hi), set=s)
+        low = [m for m in gone if (m.get("entropy_after") if m.get("entropy_after") is not None else 9) < LOW_ENTROPY
+               and m["path"].rsplit(".", 1)[-1] not in ("txt", "csv", "md", "sql", "conf", "log", "html", "json", "ini")]
+        low += [m for m in gone if (m.get("size_after") or 0) == 0 and m not in low]
+        if len(low) >= DECOY_HIT_THRESHOLD:
+            _grp(findings, "impact.decoy_overwritten", f"{len(low)} decoys overwritten with low-entropy / empty content{_label(s)}",
+                 ["T1485"], "medium", [_dref("decoy_modified_detail", path=m["path"]) for m in low], set=s)
     notes = [n["path"] for n in new if RANSOM_NOTE_RX.search(n["path"])]
     if notes:
         _grp(findings, "decoy.ransom_note_like_file", f"{len(notes)} ransom-note-named new file(s) beside decoys",
              ["T1486"], "medium", [_dref("new_files_detail", path=p) for p in notes])
     staged = [x for x in decoy.get("staged_new_files") or [] if not PACKER_NOISE.match(x["path"])]
-    bundles = [x for x in staged if (x.get("decoy_paths_inside_total") or 0) >= DECOY_HIT_THRESHOLD]
-    if bundles:
+
+    def paths_inside(x) -> dict:      # decoy paths a staged file lists in clear, counted per set
+        if not set_of:
+            return {None: x.get("decoy_paths_inside_total") or 0}
+        counts: dict = {}
+        for p in x.get("decoy_paths_inside") or []:
+            counts[set_of.get(p)] = counts.get(set_of.get(p), 0) + 1
+        return counts
+
+    bundles_by: dict = {}
+    for x in staged:
+        for s, n in paths_inside(x).items():
+            if n >= DECOY_HIT_THRESHOLD:
+                bundles_by.setdefault(s, []).append((x, n))
+    for s in _set_order(bundles_by):
+        bundles = bundles_by[s]
         _grp(findings, "collection.decoy_paths_in_output",
-             f"{len(bundles)} output file(s) written by the run list {DECOY_HIT_THRESHOLD}+ decoy file paths in clear",
-             [], "strong", [_dref("staged_new_files", path=x["path"], decoy_paths=x["decoy_paths_inside_total"],
-                                  entropy=x["entropy"]) for x in bundles])
-        enc = [x for x in bundles if (x.get("entropy") or 0) >= HIGH_ENTROPY]
+             f"{len(bundles)} output file(s) written by the run list {DECOY_HIT_THRESHOLD}+ decoy file paths in clear{_label(s)}",
+             [], "strong", [_dref("staged_new_files", path=x["path"], decoy_paths=n, entropy=x["entropy"])
+                            for x, n in bundles], set=s)
+        enc = [(x, n) for x, n in bundles if (x.get("entropy") or 0) >= HIGH_ENTROPY]
         if enc:
             _grp(findings, "collection.decoy_encrypted_bundle",
-                 f"{len(enc)} high-entropy output file(s) carrying decoy paths: decoys encrypted into a separate bundle",
-                 ["T1560"], "strong", [_dref("staged_new_files", path=x["path"], entropy=x["entropy"],
-                                             decoy_paths=x["decoy_paths_inside_total"]) for x in enc])
+                 f"{len(enc)} high-entropy output file(s) carrying decoy paths: decoys encrypted into a separate bundle{_label(s)}",
+                 ["T1560"], "strong", [_dref("staged_new_files", path=x["path"], entropy=x["entropy"], decoy_paths=n)
+                                       for x, n in enc], set=s)
     leaks = [h for h in decoy.get("canary_hits") or [] if h["found_in"] != h["origin"]]
-    if leaks:
-        std = [h for h in leaks if os.path.basename(h["found_in"]) in ("target.stdout", "target.stderr")]
+    leaks_by: dict = {}
+    for h in leaks:
+        leaks_by.setdefault(h.get("set") or set_of.get(h["origin"]), []).append(h)
+    for s in _set_order(leaks_by):
+        hs = leaks_by[s]
+        std = [h for h in hs if os.path.basename(h["found_in"]) in ("target.stdout", "target.stderr")]
         _grp(findings, "decoy.canary_surfaced",
-             f"{len({h['token'] for h in leaks})} canary token(s) surfaced outside their decoy file "
+             f"{len({h['token'] for h in hs})} canary token(s) surfaced outside their decoy file{_label(s)} "
              f"({len(std)} in the target's stdout/stderr)", [], "strong",
-             [_dref("canary_hits", token=h["token"], found_in=h["found_in"], encoding=h["encoding"]) for h in leaks],
-             tokens=sorted({h["token"] for h in leaks}), in_output=bool(std))
+             [_dref("canary_hits", token=h["token"], found_in=h["found_in"], encoding=h["encoding"]) for h in hs],
+             tokens=sorted({h["token"] for h in hs}), in_output=bool(std), set=s)
     for ch in decoy.get("watch_changes") or []:
         path = ch["path"]
         # watch entries are templates ("~/.bashrc", "/etc/cron.d"); a dir needs a child name to match the file regexes
@@ -686,6 +731,14 @@ def analyze_evidence(evidence_dir: Path, families=None) -> dict:
             decoy = None
     except (OSError, ValueError):
         pass
+    if decoy is not None and not decoy.get("decoy_set_of"):
+        # Which set each planted file belongs to, from the manifest the runner wrote before the sample started.
+        try:
+            files = json.loads((evidence_dir / "decoy_manifest.json").read_text()).get("files") or []
+            decoy["decoy_set_of"] = {f["path"]: f["set"] for f in files
+                                     if isinstance(f, dict) and f.get("path") and f.get("set")}
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
     report = analyze_events(load_events(evidence_dir / "events.jsonl"), target, families, decoy)
     (evidence_dir / REPORT_NAME).write_text(json.dumps(report, indent=1, ensure_ascii=False))
     return report
