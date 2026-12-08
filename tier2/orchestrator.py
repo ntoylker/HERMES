@@ -30,6 +30,7 @@ PKG_DIR = Path(__file__).resolve().parent       # mvp/tier2/
 REPO_ROOT = PKG_DIR.parent                      # mvp/
 GUEST_RUNNER = PKG_DIR / "guest" / "runner.py"
 GUEST_DECOYS = PKG_DIR / "guest" / "decoys.py"  # imported by the guest runner from the same directory
+DEFAULT_PERF_BUFFER_PAGES = 8192                # Tracee per-CPU perf buffer, 32 MB/CPU (stress-tested: tier2/stress.py)
 PROBES_DIR = PKG_DIR / "probes"
 RUNS_DIR = PKG_DIR / "runs"                     # output for probes + the live viewer (samples keep their own run dir)
 ORACLE_REPORT_NAME = "oracle_report.json"
@@ -42,11 +43,12 @@ DEFAULT_LAB_DIR = Path.home() / "hermes-tier2"
 DEFAULT_DOMAIN = "hermes-tier2-guest"
 DEFAULT_SNAPSHOT = "clean-state"
 DEFAULT_NETWORK = "hermes-isolated"
-DEFAULT_TIMEOUT_S = 30
 GUEST_USER = "hermes"
 GUEST_STAGE = "/home/hermes/tier2"        # runner + inputs pushed here each run
 GUEST_OUTDIR = "/var/tmp/hermes-run"      # runner's capture output
 MAX_EVIDENCE_BYTES = 256 * 1024 * 1024    # cap on what is pulled back from a (possibly hostile) guest
+SMALL_FILE_BYTES = 4 * 1024 * 1024        # files up to this size come out of their own reserve, so one huge
+SMALL_RESERVE_BYTES = 16 * 1024 * 1024    # events.jsonl cannot crowd out done.json and the other reports
 LIBVIRT_URI = "qemu:///system"
 
 
@@ -153,28 +155,54 @@ class Guest:
     def pull_evidence(self, dest: Path) -> bool:
         # Tar over SSH from a guest that just ran untrusted code: take only flat regular files, cap total
         # bytes, never trust member paths. `work/` (the target's own cwd) is excluded; the runner's
-        # work_listing.json already records what it left behind.
+        # work_listing.json already records what it left behind. A file over the cap is cut, not skipped
+        # (a .jsonl at its last whole line), and the small reports still come through. True = something was cut.
         dest.mkdir(parents=True, exist_ok=True)
         cmd = ["ssh", *self.ssh_opts, f"{GUEST_USER}@{self.ip}",
                f"sudo tar -C {GUEST_OUTDIR} --exclude=./work -cf - ."]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        truncated, total = False, 0
+        truncated, budget, reserve = False, MAX_EVIDENCE_BYTES, SMALL_RESERVE_BYTES
         try:
             with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
                 for m in tf:
                     name = Path(m.name).name
                     if not m.isfile() or name in ("", ".", ".."):
                         continue
-                    total += m.size
-                    if total > MAX_EVIDENCE_BYTES:
-                        truncated = True
-                        break
-                    data = tf.extractfile(m).read()
-                    (dest / name).write_bytes(data)
+                    if m.size <= SMALL_FILE_BYTES and m.size <= reserve:
+                        reserve -= m.size
+                        take = m.size
+                    else:
+                        take = min(m.size, budget)
+                        budget -= take
+                    truncated = truncated or take < m.size
+                    if take == 0 and m.size:
+                        continue
+                    source, left, line_end = tf.extractfile(m), take, 0
+                    with (dest / name).open("wb") as out:
+                        while left:
+                            chunk = source.read(min(left, 1 << 20))
+                            if not chunk:
+                                break
+                            if b"\n" in chunk:
+                                line_end = out.tell() + chunk.rfind(b"\n") + 1
+                            out.write(chunk)
+                            left -= len(chunk)
+                        if take < m.size and name.endswith(".jsonl"):
+                            out.truncate(line_end)
         finally:
             proc.kill()
             proc.wait()
         return truncated
+
+
+def run_notes(timed_out: bool, timeout_s: int, truncated: bool) -> dict:
+    """What a reader of oracle_report.json must know before trusting a not_observed."""
+    notes = []
+    if timed_out:
+        notes.append(f"Timed out: the sample was still running after {timeout_s} s, so not_observed may only mean not yet.")
+    if truncated:
+        notes.append("Evidence truncated: the capture was larger than the host keeps, so its end is missing.")
+    return {"timed_out": timed_out, "timeout_s": timeout_s, "evidence_truncated": truncated, "notes": notes}
 
 
 def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_dir: Path, preflight: dict) -> dict:
@@ -185,8 +213,9 @@ def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_d
     result: dict = {"evidence_dir": str(evidence), **preflight}
     categories = candidate.get("categories") or [tier2_profiles.UNCLASSIFIED]
     profile = tier2_profiles.plan_for(categories)   # which decoys to seed, which rule families to arm
+    timeout_s = args.timeout if args.timeout is not None else profile["timeout_s"]
     result.update(categories=profile["categories"], decoy_sets=None if args.no_decoys else profile["decoy_sets"],
-                  rule_families=profile["rule_families"])
+                  rule_families=profile["rule_families"], timeout_s=timeout_s, perf_buffer_pages=args.perf_buffer_pages)
     try:
         guest.reset()
         guest.boot()
@@ -195,13 +224,13 @@ def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_d
         guest.push([c["path"] for c in candidates], f"{GUEST_STAGE}/in")  # target + importable siblings
         # Outer cap = runner's own ready-wait + target timeout + drain slack; overrun means a wedged runner.
         runner_cmd = (f"sudo python3 {GUEST_STAGE}/runner.py {shlex.quote(f'{GUEST_STAGE}/in/{name}')} "
-                      f"--outdir {GUEST_OUTDIR} --timeout {args.timeout}")
+                      f"--outdir {GUEST_OUTDIR} --timeout {timeout_s} --perf-buffer-pages {args.perf_buffer_pages}")
         if not args.no_decoys:
             runner_cmd += f" --decoy-sets {shlex.quote(','.join(profile['decoy_sets']) or 'none')}"
         # Allow generated code that self-gates on target IP to bypass the check in this isolated environment.
         if getattr(args, "skip_target_host_check", False):
             runner_cmd += " --env HERMES_SKIP_TARGET_HOST_CHECK=1"
-        run = guest.ssh(runner_cmd, timeout=args.timeout + 120, check=False)
+        run = guest.ssh(runner_cmd, timeout=timeout_s + 120, check=False)
         result["evidence_truncated"] = guest.pull_evidence(evidence)
         done_path = evidence / "done.json"
         if not done_path.exists():
@@ -211,14 +240,15 @@ def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_d
         result.update(outcome=done.get("status", "runner_error"), exit_code=done.get("exit_code"),
                       timed_out=done.get("timed_out"), target_runtime_s=done.get("target_runtime_s"),
                       event_total=done.get("event_total"), event_counts=done.get("event_counts"),
-                      runner_error=done.get("error"))
+                      events_lost=done.get("events_lost"), runner_error=done.get("error"))
         # Rule layer: deterministic signals over the capture. Its failure must not void a good capture.
         try:
             report = tier2_rules.analyze_evidence(evidence, families=profile["rule_families"])
             oracle = tier2_profiles.evaluate(categories, report)
+            oracle.update(run_notes(bool(done.get("timed_out")), timeout_s, bool(result.get("evidence_truncated"))))
             (evidence / ORACLE_REPORT_NAME).write_text(json.dumps(oracle, indent=1, ensure_ascii=False))
             result.update(signals=report["signals"], behavior_report=str(evidence / tier2_rules.REPORT_NAME),
-                          oracle_report=str(evidence / ORACLE_REPORT_NAME), oracle_counts=oracle["counts"],
+                          oracle_report=str(evidence / ORACLE_REPORT_NAME), oracle_counts=oracle["counts"], notes=oracle["notes"],
                           oracle_checks={f"{c['category']}.{c['id']}": c["status"] for c in oracle["checks"]})
         except Exception as exc:
             result.update(signals=None, rules_error=str(exc))
@@ -248,6 +278,8 @@ def _print_oracle(result: dict) -> None:
     print(f"    category: {', '.join(result.get('categories') or [])}  (decoys: {result.get('decoy_sets')})")
     for key, status in (result.get("oracle_checks") or {}).items():
         print(f"      [{status:12}] {key}")
+    for note in result.get("notes") or []:
+        print(f"      NOTE: {note}")
 
 
 def main() -> None:
@@ -255,7 +287,8 @@ def main() -> None:
         description="Tier 2: capture each file's behavior inside a snapshot-reset, no-egress VM under Tracee")
     parser.add_argument("run_dir", help="Directory of .py files (e.g. tier2/probes/)")
     parser.add_argument("--plan", help="Optional Stage 2 plan JSON, for task_id recovery on untracked files")
-    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, help="Per-file target wall-clock cap (s)")
+    parser.add_argument("--timeout", type=int, default=None,
+                        help="Per-file target wall-clock cap (s). Default: the file's category limit (profiles.TIMEOUT_S)")
     parser.add_argument("--lab-dir", type=Path, default=DEFAULT_LAB_DIR, help="Dir holding guest_key and the lock")
     parser.add_argument("--domain", default=DEFAULT_DOMAIN)
     parser.add_argument("--snapshot", default=DEFAULT_SNAPSHOT)
@@ -268,6 +301,8 @@ def main() -> None:
                         help="Override the sample's category (repeatable / comma-separated; see tier2_profiles.CATEGORIES). "
                              "Default: the task_type from the Stage 2 plan, else 'unclassified' (every watcher armed)")
     parser.add_argument("--no-decoys", action="store_true", help="Do not seed decoy fixtures / baseline watched locations")
+    parser.add_argument("--perf-buffer-pages", type=int, default=DEFAULT_PERF_BUFFER_PAGES,
+                        help="Tracee per-CPU perf buffer in pages (default 8192 = 32 MB/CPU, so a burst of events is not lost)")
     parser.add_argument("--skip-target-host-check", action="store_true",
                         help="Bypass generated code's target-IP check; useful for testing code that self-gates on specific hosts")
     args = parser.parse_args()
@@ -346,7 +381,7 @@ def main() -> None:
             _print_oracle(result)
         elif outcome == "timeout":
             timeout_count += 1
-            print(f"    TIMEOUT: killed after {args.timeout}s, {result.get('event_total')} events captured")
+            print(f"    TIMEOUT: killed after {result.get('timeout_s')}s, {result.get('event_total')} events captured")
             print(f"    signals: {', '.join(result.get('signals') or []) or 'none'}")
             _print_oracle(result)
         else:

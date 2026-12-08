@@ -5,9 +5,10 @@ Pushed into the guest per run by tier2/orchestrator.py; analogue of tier1_runner
 Runs one target Python file as an unprivileged user under Tracee, captures scoped eBPF events as JSON,
 and writes a sentinel (done.json) last so the host knows when to stop waiting. Never modifies the target.
 """
-import argparse, collections, json, os, pwd, shutil, signal, subprocess, sys, time, urllib.request
+import argparse, collections, json, os, pwd, re, shutil, signal, subprocess, sys, time, urllib.request
 
 HEALTH_PORT = 3366
+LOST = re.compile(rb"Lost (\d+) events")   # pkg/ebpf/processor.go: one warning per batch the kernel dropped
 TRACEE = os.path.expanduser("~hermes/tracee/dist/tracee")
 # Process lifecycle, real syscalls (return values), file I/O, and network-attempt events.
 # PLUS all 30 ATT&CK-mapped Tracee signatures (compiled into binary as of 2026-11-18 fix).
@@ -29,6 +30,16 @@ EVENTS = [
 ]
 
 
+def count_lost(tracee_log: str):
+    """Events Tracee says the kernel dropped (None = no log to read). Only reported once something later reaches the same
+    per-CPU queue, which is why the chain driver ends with a flush."""
+    try:
+        with open(tracee_log, "rb") as f:
+            return sum(int(m.group(1)) for m in LOST.finditer(f.read(8 << 20)))
+    except OSError:
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("target")
@@ -40,7 +51,13 @@ def main():
     ap.add_argument("--decoy-sets", default=None,
                     help="comma list of decoy sets to seed before the run ('none' = baseline watched locations only); "
                          "omit to disable decoys entirely. See decoys.py")
+    # The next two exist for the capture stress test (tier2/stress.py); the orchestrator never passes them.
+    ap.add_argument("--perf-buffer-pages", type=int, default=None, help="Tracee --perf-buffer-size (default: Tracee's own)")
+    ap.add_argument("--exclude-events", default="", help="comma list of names to leave out of EVENTS")
     a = ap.parse_args()
+    excluded = {x for x in a.exclude_events.split(",") if x}
+    if excluded - set(EVENTS):
+        sys.exit(f"--exclude-events: not captured anyway: {sorted(excluded - set(EVENTS))}")
     if os.geteuid() != 0:
         sys.exit("must run as root (Tracee needs it)")
 
@@ -101,9 +118,11 @@ def main():
             stderr=open(os.path.join(out, "target.stderr"), "wb"))
         ev_path = os.path.join(out, "events.jsonl")
         cmd = [TRACEE, "--capabilities", "bypass=true", "--scope", f"tree={tproc.pid}",
-               "--events", ",".join(EVENTS), "--output", f"json:{ev_path}",
+               "--events", ",".join(e for e in EVENTS if e not in excluded), "--output", f"json:{ev_path}",
                "--signatures-dir", "/var/empty", "--server", f"http-address=127.0.0.1:{HEALTH_PORT}", "--server", "healthz",
                "--log", "file:" + os.path.join(out, "tracee.log")]
+        if a.perf_buffer_pages:
+            cmd += ["--perf-buffer-size", str(a.perf_buffer_pages)]
         tracee = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=open(os.path.join(out, "tracee.err"), "wb"),
                                   start_new_session=True)
         # Ready = Tracee's /healthz answers 200; fail closed if it dies or never comes up.
@@ -152,6 +171,7 @@ def main():
                 tracee.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 os.killpg(tracee.pid, signal.SIGKILL)
+        sentinel.update(perf_buffer_pages=a.perf_buffer_pages, events_lost=count_lost(os.path.join(out, "tracee.log")))
         counts = collections.Counter()
         try:
             for line in open(os.path.join(out, "events.jsonl"), errors="replace"):

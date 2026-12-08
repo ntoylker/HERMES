@@ -215,6 +215,26 @@ CATEGORIES = {
     },
 }
 
+# How long a sample may run, in seconds. A sample gets the largest value among its categories; --timeout overrides.
+# These are estimates from what each kind of behaviour has to wait for in a sealed lab with no peer, not measurements:
+# most samples finish within seconds, so a longer cap only costs time for the ones that really keep running.
+DEFAULT_TIMEOUT_S = 30
+TIMEOUT_S = {
+    "execution": 60,             # shells/interpreters start at once; a dropper may retry a download first
+    "persistence": 30,           # writing cron / systemd / rc entries is instant (re-execution is not testable here)
+    "privilege_escalation": 30,  # sudo is passwordless in the guest, so escalating is instant
+    "defense_evasion": 180,      # tampering is instant, but evasive code often sleeps before it acts
+    "credential_access": 60,     # file and process-memory sweeps take seconds; a whole-disk search a bit more
+    "discovery": 300,            # a host sweep waits seconds for every absent address on the guest's own network
+    "lateral_movement": 300,     # one ssh attempt may wait 15 s (the generated code's own cap), host after host
+    "collection_exfil": 120,     # staging is quick; "low and slow" sending pauses between pieces
+    "c2_transport": 300,         # c2.repeated_connect needs 3 tries: a 60 s beacon needs over 2 min; listeners never end
+    "impact": 120,               # 30 small decoys encrypt in seconds; slow key derivation and wider walks add up
+    "resource_hijacking": 60,    # a miner shows its name, arguments and pool connect at start; longer adds nothing
+    "non_behavioral": 30,        # nothing to wait for
+}
+
+
 # What the Stage 2 planner actually emits today (counted over data/), plus a keyword fallback for free text.
 _EXACT = {
     "data_model": ["non_behavioral"], "utility": ["non_behavioral"], "orchestrator_test": ["non_behavioral"],
@@ -265,16 +285,18 @@ def plan_for(categories: list[str]) -> dict:
     if unknown:
         raise ValueError(f"unknown categories {unknown}; known: {sorted(CATEGORIES)} + '{UNCLASSIFIED}'")
     cats = list(dict.fromkeys(categories)) or [UNCLASSIFIED]
+    known = [c for c in cats if c != UNCLASSIFIED]
+    timeout_s = max((TIMEOUT_S[c] for c in known), default=DEFAULT_TIMEOUT_S)
     if UNCLASSIFIED in cats:
         return {"categories": cats, "decoy_sets": ["documents", "credentials", "discovery"],
-                "rule_families": list(ALL_FAMILIES), "checks": []}
+                "rule_families": list(ALL_FAMILIES), "checks": [], "timeout_s": timeout_s}
     sets, fams, checks = [], [], []
     for c in cats:
         sets += CATEGORIES[c]["decoy_sets"]
         fams += CATEGORIES[c]["rule_families"]
         checks += [(c, ck) for ck in CATEGORIES[c]["checks"]]
     return {"categories": cats, "decoy_sets": list(dict.fromkeys(sets)),
-            "rule_families": list(dict.fromkeys(fams)), "checks": checks}
+            "rule_families": list(dict.fromkeys(fams)), "checks": checks, "timeout_s": timeout_s}
 
 
 def _matches(rule_id: str, pattern: str) -> bool:

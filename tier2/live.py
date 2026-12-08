@@ -55,7 +55,7 @@ def stream(g, outdir, stop):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("target", type=Path)
-    ap.add_argument("--timeout", type=int, default=30)
+    ap.add_argument("--timeout", type=int, default=None, help="default: by category (profiles.TIMEOUT_S), 30 if unclassified")
     ap.add_argument("--category", action="append", default=[])
     ap.add_argument("--hold", action="store_true", help="keep the guest running after the run (no revert) until you press Enter")
     ap.add_argument("--skip-target-host-check", action="store_true")
@@ -67,7 +67,9 @@ def main():
     g = orch.Guest(ns)
     cats = [c for part in a.category for c in part.split(",") if c] or [tier2_profiles.UNCLASSIFIED]
     profile = tier2_profiles.plan_for(cats)
-    print(f"categories={profile['categories']} decoys={profile['decoy_sets']} families={profile['rule_families']}")
+    timeout_s = a.timeout if a.timeout is not None else profile["timeout_s"]
+    print(f"categories={profile['categories']} decoys={profile['decoy_sets']} families={profile['rule_families']} "
+          f"time limit={timeout_s}s")
     evid = orch.RUNS_DIR / "live" / f"{target.stem}-{int(time.time())}"
     try:
         print("\n[1] revert to snapshot + cold boot"); g.reset(); g.boot()
@@ -78,7 +80,7 @@ def main():
         siblings = [target] + [p for p in target.parent.glob("*.py") if p != target]
         g.push(siblings, f"{orch.GUEST_STAGE}/in")
         cmd = (f"sudo python3 {orch.GUEST_STAGE}/runner.py {shlex.quote(f'{orch.GUEST_STAGE}/in/{target.name}')} "
-               f"--outdir {orch.GUEST_OUTDIR} --timeout {a.timeout} --decoy-sets {shlex.quote(','.join(profile['decoy_sets']) or 'none')}")
+               f"--outdir {orch.GUEST_OUTDIR} --timeout {timeout_s} --decoy-sets {shlex.quote(','.join(profile['decoy_sets']) or 'none')}")
         if a.skip_target_host_check:
             cmd += " --env HERMES_SKIP_TARGET_HOST_CHECK=1"
         print("[3] runner:", cmd, "\n    --- live Tracee events (target process tree only) ---")
@@ -86,7 +88,7 @@ def main():
         th = threading.Thread(target=stream, args=(g, orch.GUEST_OUTDIR, stop), daemon=True)
         th.start()
         t0 = time.time()
-        run = g.ssh(cmd, timeout=a.timeout + 120, check=False)
+        run = g.ssh(cmd, timeout=timeout_s + 120, check=False)
         time.sleep(2); stop.set(); th.join(timeout=5)
         print(f"    --- runner exited rc={run.returncode} after {time.time() - t0:.1f}s ---")
         g.pull_evidence(evid)
