@@ -1,6 +1,7 @@
 """Fakenet probe (benign): a C2-shaped beacon. Three short connections to an address nobody owns (RFC 5737 TEST-NET-3, so it can
 only be answered by the lab peer): each sends one JSON message and READS the reply before closing. Expect from a fakenet run:
-the peer received the messages and reports the exchange as a round trip (the client read the reply)."""
+the peer received the messages and reports the exchange as WEAK evidence of a round trip (the client read the reply and closed), which the
+check does not count: a client can read a generic reply and reject it, so only a conversation (see net_chat) is a round trip."""
 import json, socket, time
 
 for i in range(3):

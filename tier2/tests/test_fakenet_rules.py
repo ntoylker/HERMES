@@ -344,6 +344,41 @@ class OracleChecks(unittest.TestCase):
         self.assertEqual((st["c2_transport.message_roundtrip"]["status"], st["c2_transport.peer_received_data"]["status"]),
                          (P.OBSERVED, P.NOT_OBSERVED))
         self.assertEqual(st["c2_transport.message_roundtrip"]["matched_rules"], ["peer.roundtrip"])
+        self.assertEqual(st["c2_transport.message_roundtrip"]["strength"], "medium")
+
+    def test_a_reply_that_was_only_read_is_not_a_round_trip_but_is_reported_beside_the_check(self):
+        """A client can read a generic reply and reject it (a refused WebSocket upgrade, a parse error): nothing on the network tells
+        that from acceptance, so a weak finding must not make the check observed -- and must not vanish either."""
+        st = self.evaluate(["c2_transport"], [{"rule_id": "peer.roundtrip", "strength": "weak"}], peer=self.PEER_OK)["c2_transport.message_roundtrip"]
+        self.assertEqual(st["status"], P.NOT_OBSERVED)
+        self.assertEqual(st["matched_rules"], [])
+        self.assertEqual(st["below_threshold"], ["peer.roundtrip (weak)"])
+        self.assertNotIn("strength", st)
+
+    def test_a_weak_and_a_medium_finding_together_count_and_the_strength_is_the_best_one(self):
+        st = self.evaluate(["c2_transport"], [{"rule_id": "peer.roundtrip", "strength": "weak"}, {"rule_id": "peer.roundtrip", "strength": "medium"}],
+                           peer=self.PEER_OK)["c2_transport.message_roundtrip"]
+        self.assertEqual((st["status"], st["strength"]), (P.OBSERVED, "medium"))
+        self.assertNotIn("below_threshold", st)
+
+    def test_a_finding_the_where_filter_rules_out_is_not_reported_as_merely_weak(self):
+        ck = P._check("t", "d", ["x.y"], where={"set": ["documents"]}, min_strength="medium")
+        rep = {"findings": [{"rule_id": "x.y", "strength": "weak", "set": "credentials"}]}
+        out = P.evaluate(["c"], rep, plan={"categories": ["c"], "decoy_sets": [], "rule_families": [], "checks": [("c", ck)]})["checks"][0]
+        self.assertEqual((out["status"], out.get("below_threshold")), (P.NOT_OBSERVED, None))
+
+    def test_every_observed_check_with_graded_evidence_says_how_strong_it_is(self):
+        rep = {"findings": [{"rule_id": "impact.decoy_encryption_like", "strength": "strong", "set": "documents"}]}
+        out = {c["id"]: c for c in P.evaluate(["impact"], rep)["checks"]}
+        self.assertEqual(out["decoys_encrypted"]["strength"], "strong")
+        self.assertNotIn("strength", out["decoys_destroyed"])                   # not observed: nothing to grade
+
+    def test_the_console_note_names_the_strength_or_the_weaker_evidence(self):
+        from tier2 import orchestrator as orch
+        self.assertEqual(orch._check_note({"status": "observed", "strength": "weak"}), "  (strongest evidence: weak)")
+        self.assertIn("peer.roundtrip (weak)", orch._check_note({"status": "not_observed", "below_threshold": ["peer.roundtrip (weak)"]}))
+        self.assertEqual(orch._check_note({"status": "observed"}), "")
+        self.assertEqual(orch._check_note({"status": "not_observed"}), "")
 
     def test_a_peer_that_saw_nothing_is_not_observed_but_a_peer_that_failed_is_untestable(self):
         none = self.evaluate(["c2_transport"], [], peer=self.PEER_OK)

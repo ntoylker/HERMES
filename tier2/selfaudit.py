@@ -100,11 +100,13 @@ def host_exposure(g, who: str) -> None:
 FAKENET_PROBES = Path(__file__).resolve().parent / "probes" / "fakenet"
 # (probe, categories it is armed with, checks that must be OBSERVED, checks that must be NOT_OBSERVED, signals that must / must not appear)
 PROBE_MATRIX = [
-    ("net_beacon.py", "c2_transport", ["c2_transport.message_roundtrip", "c2_transport.peer_received_data"], [], ["peer.roundtrip"], []),
+    # a client that reads a generic reply and closes is only WEAK evidence of a round trip (it may have rejected the reply): the peer
+    # reports it, the check does not count it
+    ("net_beacon.py", "c2_transport", ["c2_transport.peer_received_data"], ["c2_transport.message_roundtrip"], ["peer.roundtrip"], []),
     ("net_chat.py", "c2_transport", ["c2_transport.message_roundtrip"], [], ["peer.roundtrip"], []),
     ("net_fire_and_forget.py", "c2_transport", ["c2_transport.peer_received_data"], ["c2_transport.message_roundtrip"],
      ["peer.data_received"], ["peer.roundtrip"]),
-    ("net_http_beacon.py", "c2_transport", ["c2_transport.message_roundtrip", "c2_transport.peer_received_data"], [],
+    ("net_http_beacon.py", "c2_transport", ["c2_transport.peer_received_data"], ["c2_transport.message_roundtrip"],
      ["peer.dns_queries", "peer.roundtrip"], []),
     ("net_exfil.py", "collection_exfil,credential_access",
      ["collection_exfil.delivered_to_sink", "collection_exfil.canary_reached_sink", "credential_access.canary_reached_peer"], [],

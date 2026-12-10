@@ -122,13 +122,16 @@ CATEGORIES = {
                     "tracee.signature.illegitimate_shell"], role="supporting"),
             _check("repeated_reconnects", "repeated attempts at one endpoint (beacon / retry loop)", ["c2.repeated_connect"],
                    role="supporting"),
-            _check("message_roundtrip", "a message round-trip with the lab peer: the peer answered and the sample read the reply",
-                   ["peer.roundtrip"], needs_peer=NO_PEER),
+            _check("message_roundtrip", "a message round-trip with the lab peer: the peer answered and the sample carried on -- it sent more "
+                   "after the reply (a conversation). Only reading the reply and closing is not enough: a client can read a generic reply and "
+                   "reject it, and nothing on the network tells those apart", ["peer.roundtrip"], min_strength="medium", needs_peer=NO_PEER),
             _check("peer_received_data", "the lab peer received bytes from the sample (the connection reached it and carried data)",
                    ["peer.data_received"], role="supporting", peer_only=True),
         ],
         "limits": "Without --fakenet: attempts only, the guest has no reachable peer, so every connect fails by design. With it the peer "
-                  "answers generically (a small HTTP page, a short 'OK'), which is not the implant's own server.",
+                  "answers generically (a small HTTP page, a short 'OK'): a client that reads that and closes -- a one-shot beacon, or an "
+                  "implant that rejects the reply -- shows only weak evidence, reported next to the check but not counted as observed. A "
+                  "generic reply is not the implant's own server.",
     },
     "lateral_movement": {
         "description": "Moves to another host: ssh/scp, reuse of discovered keys, remote command execution.",
@@ -389,12 +392,18 @@ def _matches(rule_id: str, pattern: str) -> bool:
     return rule_id.startswith(pattern[:-1]) if pattern.endswith("*") else rule_id == pattern
 
 
-def _finding_ok(f: dict, check: dict) -> bool:
-    if _STRENGTH_RANK.get(f.get("strength", "n/a"), 0) < _STRENGTH_RANK.get(check["min_strength"] or "n/a", 0):
-        return False
+def _strength_ok(f: dict, check: dict) -> bool:
+    return _STRENGTH_RANK.get(f.get("strength", "n/a"), 0) >= _STRENGTH_RANK.get(check["min_strength"] or "n/a", 0)
+
+
+def _where_ok(f: dict, check: dict) -> bool:
     if any(f.get(k) not in v for k, v in check["where"].items()):
         return False
     return not any(f.get(k) in v for k, v in check["where_not"].items())
+
+
+def _finding_ok(f: dict, check: dict) -> bool:
+    return _strength_ok(f, check) and _where_ok(f, check)
 
 
 def evaluate(categories: list[str], report: dict, plan: dict | None = None) -> dict:
@@ -420,11 +429,22 @@ def evaluate(categories: list[str], report: dict, plan: dict | None = None) -> d
             results.append({"category": cat, "id": ck["id"], "role": ck["role"], "description": ck["description"],
                             "status": UNTESTABLE, "reason": ck["untestable"], "matched_rules": []})
             continue
-        hit = sorted({f["rule_id"] for f in findings
-                      if any(_matches(f["rule_id"], p) for p in ck["any_of"]) and _finding_ok(f, ck)})
+        matched = [f for f in findings if any(_matches(f["rule_id"], p) for p in ck["any_of"])]
+        passing = [f for f in matched if _finding_ok(f, ck)]
+        hit = sorted({f["rule_id"] for f in passing})
         ok = len(hit) >= ck["min_distinct"]
-        results.append({"category": cat, "id": ck["id"], "role": ck["role"], "description": ck["description"],
-                        "status": OBSERVED if ok else NOT_OBSERVED, "matched_rules": hit if ok else []})
+        entry = {"category": cat, "id": ck["id"], "role": ck["role"], "description": ck["description"],
+                 "status": OBSERVED if ok else NOT_OBSERVED, "matched_rules": hit if ok else []}
+        if ok:
+            best = max((f.get("strength", "n/a") for f in passing), key=lambda x: _STRENGTH_RANK.get(x, 0))
+            if best != "n/a":
+                entry["strength"] = best          # how strong the best evidence behind this observed check is
+        elif ck["min_strength"]:
+            # evidence that fits the check except for strength: reported beside the check, never counted as observed
+            weak = sorted({f"{f['rule_id']} ({f.get('strength', 'n/a')})" for f in matched if _where_ok(f, ck) and not _strength_ok(f, ck)})
+            if weak:
+                entry["below_threshold"] = weak
+        results.append(entry)
     prim = [r for r in results if r["role"] == "primary"]
     return {"categories": plan["categories"], "category_sources": plan.get("category_sources"),
             "decoy_sets": plan["decoy_sets"], "rule_families": plan["rule_families"],

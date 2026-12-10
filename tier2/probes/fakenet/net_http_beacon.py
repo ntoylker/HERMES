@@ -1,5 +1,5 @@
 """Fakenet probe (benign): an HTTP beacon to a NAME (the peer's DNS resolves it) -- GET then POST. Expect: DNS queries, the exchange with the
-emulated HTTP service reported as a round trip, the POST body stored there."""
+emulated HTTP service reported as weak evidence of a round trip (not counted: one request, one generic page, then closed), the POST body stored there."""
 import urllib.request
 
 for method, data in (("GET", None), ("POST", b'{"status":"alive","probe":true}')):

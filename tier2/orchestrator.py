@@ -551,10 +551,20 @@ def _is_elf(path: Path) -> bool:
         return False
 
 
-def _print_oracle(result: dict) -> None:
+def _check_note(c: dict) -> str:
+    """What to read next to a check: how strong the best evidence behind an observed one is, or the weaker evidence that did not count."""
+    if c.get("status") == "observed" and c.get("strength"):
+        return f"  (strongest evidence: {c['strength']})"
+    if c.get("below_threshold"):
+        return f"  (not counted, only weaker evidence: {', '.join(c['below_threshold'])})"
+    return ""
+
+
+def _print_oracle(result: dict, oracle: dict | None = None) -> None:
     print(f"    category: {', '.join(result.get('categories') or [])}  (decoys: {result.get('decoy_sets')})")
+    notes = {f"{c['category']}.{c['id']}": _check_note(c) for c in (oracle or {}).get("checks") or []}
     for key, status in (result.get("oracle_checks") or {}).items():
-        print(f"      [{status:12}] {key}")
+        print(f"      [{status:12}] {key}{notes.get(key, '')}")
     for note in result.get("notes") or []:
         print(f"      NOTE: {note}")
 
@@ -585,8 +595,9 @@ def _print_chain(report: dict, path: Path) -> None:
         print(f"    signals: {', '.join(report['signals'] or []) or 'none'}")
         _print_helpers(report.get("helpers"))
         print(f"    categories: {', '.join(report['categories'] or [])}")
+        notes = {f"{c['category']}.{c['id']}": _check_note(c) for c in (report.get("oracle") or {}).get("checks") or []}
         for key, status in report["checks"].items():
-            print(f"      [{status:12}] {key}")
+            print(f"      [{status:12}] {key}{notes.get(key, '')}")
     for note in report["caveats"]:
         print(f"      NOTE: {note}")
     print(f"    run report: {path}")
@@ -731,13 +742,13 @@ def _run_files(args, run_dir: Path) -> None:
                   f"({result['wall_time_s']:.0f}s total)")
             print(f"    signals: {', '.join(result.get('signals') or []) or 'none'}")
             _print_helpers(result.get("helpers"))
-            _print_oracle(result)
+            _print_oracle(result, oracle)
         elif outcome == "timeout":
             timeout_count += 1
             print(f"    TIMEOUT: killed after {result.get('timeout_s')}s, {result.get('event_total')} events captured")
             print(f"    signals: {', '.join(result.get('signals') or []) or 'none'}")
             _print_helpers(result.get("helpers"))
-            _print_oracle(result)
+            _print_oracle(result, oracle)
         else:
             err_count += 1
             print(f"    FAIL: {outcome}: {result.get('message') or result.get('runner_error')}")
