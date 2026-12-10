@@ -10,15 +10,23 @@ Tracee, the rule layer or the decoy code?  Host-side; drives the real VM (3-5 mi
               what it did; every ledger entry is looked up in Tracee's events.jsonl. Reports recall per operation
               and lists every miss -- a miss is a capture blind spot the rule layer silently inherits.
 
+  4. FAKENET  (only with --fakenet; ~10 minutes) the same tests for the peer VM and for the pair:
+              the peer reverts like the sample VM; neither VM can reach the host; the peer cannot reach a public address; the sample
+              VM's probe to an address nobody owns is answered by THIS run's peer; then the benign probes in tier2/probes/fakenet/
+              run through the real orchestrator, and each peer-backed check must say OBSERVED for the probe that does the thing and
+              NOT_OBSERVED for the controls (a client that never reads the reply, a scan that delivers nothing, an idle program):
+              the check that decides whether the fake network can produce a false green.
+
 Exit code 0 only if every check passes. Prints raw numbers, not adjectives.
 """
-import argparse, json, re, shlex, subprocess, sys, time, uuid
+import argparse, json, re, shlex, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tier2 import orchestrator as orch
+from tier2.fakenet import host as fnhost
 
 HERE = orch.REPO_ROOT
 MARK = f"HERMES_AUDIT_{uuid.uuid4().hex[:8]}"
@@ -61,7 +69,13 @@ def revert_and_egress(g):
     # With the host's DNS closed (tier2/host-isolation.nft) a lookup no longer fails fast: the resolver retries until it gives up.
     dns = g.ssh("timeout 12 getent hosts example.com || echo NXDOMAIN", timeout=40, check=False).stdout.decode().strip()
     check("guest cannot resolve public names", "NXDOMAIN" in dns or not re.search(r"\d+\.\d+\.\d+\.\d+", dns), dns[:80])
-    # Host side: what listens, and which of it the guest can actually reach through the bridge IP.
+    host_exposure(g, "guest")
+    g.reset()
+
+
+def host_exposure(g, who: str) -> None:
+    """Host side: what listens, and which of it the VM `g` can actually reach through the bridge IP (none may be reachable), plus
+    the host's DNS (udp/53), which must stay silent."""
     gw = "192.168.100.1"
     ss = subprocess.run(["ss", "-ltnH"], capture_output=True, text=True).stdout
     ports = sorted({int(m.group(1)) for ln in ss.splitlines()
@@ -71,15 +85,129 @@ def revert_and_egress(g):
     o = g.ssh("python3 -c %s %s" % (shlex.quote(probe), " ".join(map(str, ports)) or "22"), timeout=60).stdout.decode()
     reachable = [int(l.split()[0]) for l in o.splitlines() if "OPEN" in l]
     print(f"      host listens (wildcard/bridge) on: {ports}")
-    print(f"      guest can reach on {gw}: {reachable}")
-    check("no host TCP service is reachable from the guest", not reachable,
+    print(f"      {who} can reach on {gw}: {reachable}")
+    check(f"no host TCP service is reachable from the {who}", not reachable,
           f"reachable={reachable}  (tier2/host-isolation.nft drops guest-initiated traffic to the host)")
     dns_probe = ("import socket\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(3)\n"
                  "s.sendto(b'\\x12\\x34\\x01\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x07example\\x03com\\x00\\x00\\x01\\x00\\x01',('%s',53))\n"
                  "try:\n s.recvfrom(512);print('ANSWERED')\nexcept OSError:\n print('silent')" % gw)
     udp = g.ssh("python3 -c %s" % shlex.quote(dns_probe), timeout=20, check=False).stdout.decode().strip()
-    check("the host's DNS (udp/53 on the bridge address) does not answer the guest", udp == "silent", udp)
+    check(f"the host's DNS (udp/53 on the bridge address) does not answer the {who}", udp == "silent", udp)
+
+
+# ---- 4. FAKENET --------------------------------------------------------------------------------------------------
+
+FAKENET_PROBES = Path(__file__).resolve().parent / "probes" / "fakenet"
+# (probe, categories it is armed with, checks that must be OBSERVED, checks that must be NOT_OBSERVED, signals that must / must not appear)
+PROBE_MATRIX = [
+    ("net_beacon.py", "c2_transport", ["c2_transport.message_roundtrip", "c2_transport.peer_received_data"], [], ["peer.roundtrip"], []),
+    ("net_chat.py", "c2_transport", ["c2_transport.message_roundtrip"], [], ["peer.roundtrip"], []),
+    ("net_fire_and_forget.py", "c2_transport", ["c2_transport.peer_received_data"], ["c2_transport.message_roundtrip"],
+     ["peer.data_received"], ["peer.roundtrip"]),
+    ("net_http_beacon.py", "c2_transport", ["c2_transport.message_roundtrip", "c2_transport.peer_received_data"], [],
+     ["peer.dns_queries", "peer.roundtrip"], []),
+    ("net_exfil.py", "collection_exfil,credential_access",
+     ["collection_exfil.delivered_to_sink", "collection_exfil.canary_reached_sink", "credential_access.canary_reached_peer"], [],
+     ["peer.canary_received", "peer.upload_stored"], []),
+    ("net_scan.py", "discovery,lateral_movement", ["discovery.sweep_seen_by_peer", "lateral_movement.sweep_seen_by_peer"],
+     ["lateral_movement.command_delivered_to_peer", "lateral_movement.login_reached_peer", "lateral_movement.payload_landed_on_peer"],
+     ["peer.scan_shape"], ["peer.file_landed", "peer.ssh_login_accepted"]),
+    ("net_ssh_worm.py", "lateral_movement",
+     ["lateral_movement.command_delivered_to_peer", "lateral_movement.login_reached_peer", "lateral_movement.payload_landed_on_peer"],
+     ["lateral_movement.sweep_seen_by_peer"], ["peer.file_landed", "peer.ssh_command_received"], ["peer.scan_shape"]),
+    ("net_dga.py", "c2_transport", [], ["c2_transport.message_roundtrip", "c2_transport.peer_received_data"],
+     ["peer.dns_many_names"], ["peer.data_received", "peer.roundtrip"]),
+    ("net_idle.py", "c2_transport", [], ["c2_transport.message_roundtrip", "c2_transport.peer_received_data"], [],
+     ["peer.data_received", "peer.roundtrip", "peer.scan_shape", "peer.dns_many_names", "peer.file_landed"]),
+]
+
+
+def revert_test(g, who: str) -> None:
+    """The same marker test as section 1, for one VM: planted files must be gone after a revert, and the boot must be a cold one."""
+    g.reset(); g.boot()
+    boot1 = g.ssh("cat /proc/sys/kernel/random/boot_id", timeout=20).stdout.decode().strip()
+    g.ssh(f"echo {MARK} > ~/AUDIT_MARKER; sudo sh -c 'echo {MARK} > /etc/AUDIT_MARKER; echo {MARK} > /var/tmp/AUDIT_MARKER; "
+          f"mkdir -p /opt/AUDIT_DIR; echo {MARK} > /opt/AUDIT_DIR/f'; sync", timeout=30)
+    present = g.ssh("ls ~/AUDIT_MARKER /etc/AUDIT_MARKER /var/tmp/AUDIT_MARKER /opt/AUDIT_DIR/f 2>&1 | grep -c AUDIT",
+                    timeout=20, check=False).stdout.decode().strip()
+    check(f"control: markers exist on the {who} before revert", present == "4", f"{present}/4 present")
+    g.reset(); g.boot()
+    boot2 = g.ssh("cat /proc/sys/kernel/random/boot_id", timeout=20).stdout.decode().strip()
+    gone = g.ssh("ls ~/AUDIT_MARKER /etc/AUDIT_MARKER /var/tmp/AUDIT_MARKER /opt/AUDIT_DIR 2>&1 | grep -c 'No such file'",
+                 timeout=20, check=False).stdout.decode().strip()
+    check(f"snapshot revert removed every marker from the {who}", gone == "4", f"{gone}/4 absent")
+    check(f"the {who} cold-booted (boot_id changed)", boot1 != boot2, f"{boot1[:8]} -> {boot2[:8]}")
     g.reset()
+
+
+def fakenet_pair(lab, network: str) -> None:
+    """Both VMs up through the real bring-up (which itself fails the run if the containment proof does not hold), then the host
+    exposure test from each, then a name lookup, then both reverted and verified."""
+    secret = fnhost.new_run_secret()
+    try:
+        problems = lab.reset_all()
+        check("both VMs start clean", not problems, "; ".join(problems))
+        proof = fnhost.bring_up(lab, "selfaudit", orch._virsh, network, secret)
+        check("the containment proof held: libvirt config of both VMs, peer from the inside, sample->peer probe", True,
+              f"probe {proof['probe']['probe_dst']} answered by this run's peer; peer: {proof['peer_net']}; peer egress: {proof['peer_no_egress']}")
+        for who, g in (("sample VM", lab.sample), ("peer VM", lab.peer)):
+            host_exposure(g, who)
+        name = lab.sample.ssh("getent hosts selfaudit-name.example || echo NONE", timeout=30, check=False).stdout.decode().strip()
+        check("a name nobody owns resolves, to the peer", name.startswith(fnhost.PEER_IP), name[:80])
+        ping = lab.sample.ssh("ping -c1 -W2 10.200.200.200 | tail -2", timeout=20, check=False).stdout.decode().strip()
+        check("an address nobody owns answers a ping, from the peer", "1 received" in ping, ping.replace("\n", " | ")[:100])
+        banner = lab.sample.ssh("python3 -c \"import socket;s=socket.create_connection(('10.200.200.200',22),timeout=5);print(s.recv(30))\"",
+                                timeout=20, check=False).stdout.decode().strip()
+        check("port 22 of an address nobody owns shows the peer's ssh", "SSH-2.0" in banner, banner[:60])
+        if lab.sample.ssh("true", timeout=10, check=False).returncode == 0:
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    done = fnhost.finish(lab, Path(tmp) / "peer")
+                check("the peer stopped with every service alive and its evidence came back", all(done["alive_at_stop"].values()),
+                      f"alive_at_stop={done['alive_at_stop']}")
+            except Exception as exc:
+                check("the peer stopped and its evidence came back", False, str(exc))
+    except Exception as exc:
+        check("the pair came up", False, f"{type(exc).__name__}: {exc}")
+    finally:
+        problems = lab.reset_all()
+        check("afterwards both VMs are powered off and on their clean snapshots", not problems, "; ".join(problems))
+
+
+def fakenet_probes(ns) -> None:
+    """Run the benign probes through the real orchestrator in --fakenet mode and compare every peer-backed check with what the probe
+    is KNOWN to do. A control that comes back OBSERVED is a false green; a probe that comes back NOT_OBSERVED is a blind spot."""
+    for probe, cats, want_obs, want_not, sig_yes, sig_no in PROBE_MATRIX:
+        r = subprocess.run([sys.executable, "-m", "tier2.orchestrator", str(FAKENET_PROBES), "--only", probe, "--category", cats,
+                            "--fakenet"], capture_output=True, text=True, cwd=HERE)
+        m = re.search(r"run report: (\S+)", r.stdout)
+        if not m or not Path(m.group(1)).exists():
+            check(f"{probe}: produced a run report", False, (r.stdout + r.stderr)[-300:].replace("\n", " | "))
+            continue
+        report = json.loads(Path(m.group(1)).read_text())
+        checks, signals = report.get("checks") or {}, set(report.get("signals") or [])
+        check(f"{probe}: the run completed with the peer analysed", report.get("outcome") == "completed" and report["fakenet"].get("peer_analysed"),
+              f"outcome={report.get('outcome')} analysed={report['fakenet'].get('peer_analysed')}")
+        for k in want_obs:
+            check(f"{probe}: {k} is observed", checks.get(k) == "observed", checks.get(k))
+        for k in want_not:
+            check(f"{probe}: {k} is NOT observed (control)", checks.get(k) == "not_observed", checks.get(k))
+        for k in sig_yes:
+            check(f"{probe}: the peer reported {k}", k in signals, "")
+        for k in sig_no:
+            check(f"{probe}: the peer did NOT report {k} (control)", k not in signals, "")
+
+
+def fakenet_audit(ns) -> None:
+    print("\n== 4. FAKENET (the peer VM and the pair) ==")
+    fns = argparse.Namespace(**vars(ns), fakenet=True, peer_domain=fnhost.DEFAULT_PEER_DOMAIN, peer_snapshot=fnhost.DEFAULT_PEER_SNAPSHOT)
+    lab = orch.Lab(fns)
+    print("-- 4a. the peer reverts like the sample VM")
+    revert_test(lab.peer, "peer VM")
+    print("-- 4b. the pair: containment proof, host exposure of both VMs, answers for addresses nobody owns")
+    fakenet_pair(lab, ns.network)
+    print("-- 4c. the benign probes: every peer-backed check against what the probe is known to do")
+    fakenet_probes(ns)
 
 
 def _flat(ev):
@@ -165,21 +293,24 @@ def fidelity():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-cycle", action="store_true"); ap.add_argument("--skip-fidelity", action="store_true")
+    ap.add_argument("--fakenet", action="store_true", help="also audit the peer VM and the fake network (section 4, ~10 minutes)")
+    ap.add_argument("--only-fakenet", action="store_true", help="run section 4 only")
     a = ap.parse_args()
     ns = argparse.Namespace(lab_dir=orch.DEFAULT_LAB_DIR, domain=orch.DEFAULT_DOMAIN, snapshot=orch.DEFAULT_SNAPSHOT,
                             network=orch.DEFAULT_NETWORK)
     print("preflight:", orch._preflight(ns))
     g = orch.Guest(ns)
     try:
-        if not a.skip_cycle:
+        if not a.skip_cycle and not a.only_fakenet:
             revert_and_egress(g)
-        if not a.skip_fidelity:
+        if not a.skip_fidelity and not a.only_fakenet:
             fidelity()
+        if a.fakenet or a.only_fakenet:
+            fakenet_audit(ns)
     finally:
-        try:
-            g.reset()
-        except Exception as e:
-            print("cleanup error:", e)
+        problems = orch.Lab(ns, include_peer=orch._peer_defined(ns)).reset_all()      # every VM of the lab, the peer too if it exists
+        if problems:
+            print("cleanup problems:", "; ".join(problems))
     bad = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(bad)}/{len(results)} checks passed" + (f"  FAILED: {bad}" if bad else ""))
     sys.exit(1 if bad else 0)
