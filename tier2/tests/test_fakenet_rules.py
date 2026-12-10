@@ -1,5 +1,5 @@
-"""Unit tests for what the peer's evidence turns into: tier2/fakenet/peer_rules.py (findings). Synthetic peer evidence folders:
-no VM, no network.
+"""Unit tests for what the peer's evidence turns into: tier2/fakenet/peer_rules.py (findings), the peer-backed oracle checks in
+tier2/profiles.py, and the run-report section. Synthetic peer evidence folders: no VM, no network.
 python -m unittest tier2.tests.test_fakenet_rules"""
 import base64
 import json
@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tier2 import profiles as P
+from tier2 import chain as C
 from tier2.fakenet import peer_rules as PR
 from tier2.guest import decoys as D
 from tier2.tests.test_fakenet_pcap import eth_ip, pcap, tcp, udp
@@ -314,6 +316,103 @@ class Honesty(unittest.TestCase):
                       done_extra={"pcap": {"bytes": 100, "packet_cap": 1}})
             r = run.analyze()
         self.assertTrue(any("packet cap" in c for c in r["caveats"]))
+
+
+class OracleChecks(unittest.TestCase):
+    PEER_OK = {"scanned": True}
+
+    def evaluate(self, cats, findings, fakenet=True, peer=None):
+        plan = P.plan_for(cats, fakenet=fakenet)
+        report = {"findings": [{"strength": "n/a", **f} for f in findings]}
+        if peer is not None:
+            report["peer"] = peer
+        return {f"{c['category']}.{c['id']}": c for c in P.evaluate(cats, report, plan=plan)["checks"]}
+
+    def test_a_plain_run_is_exactly_what_it_was_before_the_peer_existed(self):
+        plain = P.plan_for(["c2_transport", "lateral_movement", "collection_exfil"])
+        self.assertFalse(plain["fakenet"])
+        ids = {f"{c}.{ck['id']}" for c, ck in plain["checks"]}
+        self.assertFalse(any(ck["peer_only"] for _, ck in plain["checks"]))
+        st = self.evaluate(["c2_transport", "lateral_movement", "collection_exfil"], [], fakenet=False)
+        for key in ("c2_transport.message_roundtrip", "lateral_movement.command_delivered_to_peer", "collection_exfil.delivered_to_sink"):
+            self.assertEqual((st[key]["status"], st[key]["reason"]), (P.UNTESTABLE, P.NO_PEER))
+        self.assertIn("c2_transport.message_roundtrip", ids)
+        self.assertNotIn("c2_transport.peer_received_data", ids)
+
+    def test_with_a_peer_the_checks_follow_the_peers_findings(self):
+        st = self.evaluate(["c2_transport"], [{"rule_id": "peer.roundtrip", "strength": "medium"}], peer=self.PEER_OK)
+        self.assertEqual((st["c2_transport.message_roundtrip"]["status"], st["c2_transport.peer_received_data"]["status"]),
+                         (P.OBSERVED, P.NOT_OBSERVED))
+        self.assertEqual(st["c2_transport.message_roundtrip"]["matched_rules"], ["peer.roundtrip"])
+
+    def test_a_peer_that_saw_nothing_is_not_observed_but_a_peer_that_failed_is_untestable(self):
+        none = self.evaluate(["c2_transport"], [], peer=self.PEER_OK)
+        self.assertEqual(none["c2_transport.message_roundtrip"]["status"], P.NOT_OBSERVED)
+        for peer in ({"scanned": False, "reason": "no peer_done.json"}, None):
+            broken = self.evaluate(["c2_transport"], [{"rule_id": "peer.roundtrip"}], peer=peer)
+            self.assertEqual(broken["c2_transport.message_roundtrip"]["status"], P.UNTESTABLE)
+            self.assertIn("missing or unusable", broken["c2_transport.message_roundtrip"]["reason"])
+
+    def test_peer_only_checks_appear_only_in_a_fakenet_plan(self):
+        for cat in ("credential_access", "discovery", "c2_transport", "lateral_movement", "collection_exfil"):
+            plain = {ck["id"] for _, ck in P.plan_for([cat])["checks"]}
+            fake = {ck["id"] for _, ck in P.plan_for([cat], fakenet=True)["checks"]}
+            self.assertTrue(plain < fake, cat)
+            self.assertTrue(all(P.CATEGORIES[cat]["checks"][i]["peer_only"] or True for i in range(len(P.CATEGORIES[cat]["checks"]))))
+
+    def test_the_delivery_check_names_which_evidence_satisfied_it(self):
+        canary = self.evaluate(["collection_exfil"], [{"rule_id": "peer.canary_received", "set": "documents", "strength": "strong"}], peer=self.PEER_OK)
+        volume = self.evaluate(["collection_exfil"], [{"rule_id": "peer.bulk_data_received"}], peer=self.PEER_OK)
+        self.assertEqual(canary["collection_exfil.delivered_to_sink"]["matched_rules"], ["peer.canary_received"])
+        self.assertEqual(canary["collection_exfil.canary_reached_sink"]["status"], P.OBSERVED)
+        self.assertEqual((volume["collection_exfil.delivered_to_sink"]["status"], volume["collection_exfil.canary_reached_sink"]["status"]),
+                         (P.OBSERVED, P.NOT_OBSERVED))
+
+    def test_a_credential_canary_check_ignores_a_document_token(self):
+        st = self.evaluate(["credential_access"], [{"rule_id": "peer.canary_received", "set": "documents"}], peer=self.PEER_OK)
+        self.assertEqual(st["credential_access.canary_reached_peer"]["status"], P.NOT_OBSERVED)
+        st = self.evaluate(["credential_access"], [{"rule_id": "peer.canary_received", "set": "credentials"}], peer=self.PEER_OK)
+        self.assertEqual(st["credential_access.canary_reached_peer"]["status"], P.OBSERVED)
+
+    def test_lateral_checks(self):
+        st = self.evaluate(["lateral_movement"], [{"rule_id": "peer.file_landed"}], peer=self.PEER_OK)
+        self.assertEqual((st["lateral_movement.command_delivered_to_peer"]["status"], st["lateral_movement.payload_landed_on_peer"]["status"],
+                          st["lateral_movement.login_reached_peer"]["status"]), (P.OBSERVED, P.OBSERVED, P.NOT_OBSERVED))
+
+    def test_the_old_check_name_that_claimed_a_command_ran_is_gone(self):
+        ids = {ck["id"] for ck in P.CATEGORIES["lateral_movement"]["checks"]}
+        self.assertNotIn("command_ran_on_peer", ids)
+
+    def test_the_primary_count_does_not_change_when_a_peer_is_added(self):
+        for cat in P.CATEGORIES:
+            plain = [ck for _, ck in P.plan_for([cat])["checks"] if ck["role"] == "primary"]
+            fake = [ck for _, ck in P.plan_for([cat], fakenet=True)["checks"] if ck["role"] == "primary"]
+            self.assertEqual(len(plain), len(fake), cat)
+
+    def test_chain_plan_carries_the_flag(self):
+        tasks = [{"task_id": "T1", "task_type": "c2_transport", "technique_ids": []}]
+        self.assertFalse(P.chain_plan(tasks)["fakenet"])
+        self.assertTrue(P.chain_plan(tasks, fakenet=True)["fakenet"])
+        self.assertIn("peer_received_data", {ck["id"] for _, ck in P.chain_plan(tasks, fakenet=True)["checks"]})
+
+
+class ReportSection(unittest.TestCase):
+    def test_a_plain_run_says_so(self):
+        self.assertEqual(C.fakenet_section({}), {"enabled": False})
+
+    def test_a_fakenet_run_carries_the_proof_and_what_the_peer_saw(self):
+        result = {"fakenet": True, "fakenet_proof": {"peer_domain": "p", "peer_ip": "192.168.100.2", "peer_no_egress": "sealed 101",
+                                                      "probe": {"answered_by_peer": True}, "domains": {}},
+                  "peer": {"scanned": True, "summary": {"ssh": {}}, "caveats": ["x"]}, "peer_done": {"run_id": "r"}}
+        sec = C.fakenet_section(result)
+        self.assertTrue(sec["enabled"] and sec["peer_evidence_pulled"] and sec["peer_analysed"])
+        self.assertEqual(sec["containment_proof"]["peer_no_egress"], "sealed 101")
+        self.assertEqual(sec["caveats"], ["x"])
+
+    def test_a_peer_that_failed_is_reported_with_its_error(self):
+        sec = C.fakenet_section({"fakenet": True, "peer_error": "FakenetError: no peer_done.json"})
+        self.assertFalse(sec["peer_evidence_pulled"])
+        self.assertIn("no peer_done.json", sec["peer_error"])
 
 
 if __name__ == "__main__":

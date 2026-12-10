@@ -8,7 +8,8 @@ sample, and never produces a verdict (roadmap §5.2/§6 keep that a separate, st
                     oracle checks that say whether the declared behaviour was actually *observed*.
   MALWARE_FAMILIES  sample-level Linux malware families, expressed as combinations of categories -- the bridge
                     from "ransomware / botnet / infostealer ..." to the watchers above, with an honest list of what
-                    cannot be confirmed yet (fake-service network and lab peer are not built).
+                    cannot be confirmed (a plain run has no lab peer; --fakenet adds one with fake services, see
+                    docs/STAGE4_TIER2_FAKENET_DESIGN.md, and the checks that need it become answerable).
   resolve_categories / plan_for / evaluate   the glue the orchestrator calls.
 """
 
@@ -21,14 +22,20 @@ OBSERVED, NOT_OBSERVED, UNTESTABLE = "observed", "not_observed", "untestable"
 _STRENGTH_RANK = {"n/a": 0, "weak": 1, "medium": 2, "strong": 3}
 
 
+NO_PEER = "this run had no lab peer (run with --fakenet: the peer VM answers any address and port)"
+
+
 def _check(cid, description, any_of=(), role="primary", where=None, where_not=None, min_strength=None,
-           min_distinct=1, untestable=None):
+           min_distinct=1, untestable=None, needs_peer=None, peer_only=False):
     """One oracle check. `any_of` entries are rule_ids (trailing '*' = prefix match). `where` / `where_not` filter on
     attributes of a finding (e.g. dst_scope; `set` = which decoy set a planted-file finding is about -- a check that
-    wants credentials must not be satisfied by a leaked document). `untestable` = reason the guest cannot exhibit this yet."""
+    wants credentials must not be satisfied by a leaked document). `untestable` = reason this can never be exhibited here.
+    `needs_peer` = a check about what a lab peer saw: evaluated from the peer's findings (rule ids `peer.*`) in a --fakenet
+    run whose peer evidence came back, UNTESTABLE (with this reason, or the peer's own failure) otherwise.
+    `peer_only` = a check that exists only in --fakenet runs (extra evidence, nothing the plain lab ever reported)."""
     return {"id": cid, "description": description, "any_of": list(any_of), "role": role, "where": where or {},
             "where_not": where_not or {}, "min_strength": min_strength, "min_distinct": min_distinct,
-            "untestable": untestable}
+            "untestable": untestable, "needs_peer": needs_peer, "peer_only": peer_only}
 
 
 CATEGORIES = {
@@ -45,6 +52,8 @@ CATEGORIES = {
                    "staged file...)", ["decoy.canary_surfaced"], role="primary", where={"set": ["credentials"]}),
             _check("process_memory_swept", "other processes' /proc/<pid>/mem opened", ["credential_access.foreign_proc_mem"],
                    role="supporting"),
+            _check("canary_reached_peer", "a planted credential canary token arrived at the lab peer (it left the VM)",
+                   ["peer.canary_received"], role="supporting", where={"set": ["credentials"]}, peer_only=True),
         ],
         "limits": "Reading a decoy proves access, not that anything useful was extracted; the canary check is the stronger one.",
     },
@@ -58,6 +67,8 @@ CATEGORIES = {
                    ["discovery.*"], min_distinct=2),
             _check("planted_facts_collected", "a planted asset-tag canary surfaced in the sample's output or staged files",
                    ["decoy.canary_surfaced"], role="supporting", where={"set": ["discovery"]}),
+            _check("sweep_seen_by_peer", "the lab peer's capture shows a sweep: many distinct addresses probed (TCP SYNs / ICMP echoes)",
+                   ["peer.scan_shape"], role="supporting", peer_only=True),
         ],
         "limits": "Each recon observation is weak on its own (ordinary programs read these too); breadth is what counts.",
     },
@@ -111,10 +122,13 @@ CATEGORIES = {
                     "tracee.signature.illegitimate_shell"], role="supporting"),
             _check("repeated_reconnects", "repeated attempts at one endpoint (beacon / retry loop)", ["c2.repeated_connect"],
                    role="supporting"),
-            _check("message_roundtrip", "a message round-trip with a lab peer", [],
-                   untestable="the sealed network has no lab peer or fake-service responder yet (roadmap §8 phase 3)"),
+            _check("message_roundtrip", "a message round-trip with the lab peer: the peer answered and the sample read the reply",
+                   ["peer.roundtrip"], needs_peer=NO_PEER),
+            _check("peer_received_data", "the lab peer received bytes from the sample (the connection reached it and carried data)",
+                   ["peer.data_received"], role="supporting", peer_only=True),
         ],
-        "limits": "Attempts only: the guest has no reachable peer, so every connect fails by design.",
+        "limits": "Without --fakenet: attempts only, the guest has no reachable peer, so every connect fails by design. With it the peer "
+                  "answers generically (a small HTTP page, a short 'OK'), which is not the implant's own server.",
     },
     "lateral_movement": {
         "description": "Moves to another host: ssh/scp, reuse of discovered keys, remote command execution.",
@@ -126,10 +140,18 @@ CATEGORIES = {
                    ["lateral.ssh_connect_attempt", "lateral.remote_exec_tool"]),
             _check("key_or_host_material_read", "decoy keys / known_hosts / ssh config were read",
                    ["file.sensitive_access.private_key", "discovery.remote_hosts"], role="supporting"),
-            _check("command_ran_on_peer", "a command executed on the remote host", [],
-                   untestable="no lab peer exists in the sealed network"),
+            _check("command_delivered_to_peer", "an ssh command or a file transfer reached the lab peer (recorded there, never run)",
+                   ["peer.ssh_command_received", "peer.file_landed"], needs_peer=NO_PEER),
+            _check("login_reached_peer", "the sample's key opened the peer's lab account", ["peer.ssh_login_accepted"],
+                   role="supporting", peer_only=True),
+            _check("payload_landed_on_peer", "a file the sample copied appeared in the peer's filesystem (a worm's seed)",
+                   ["peer.file_landed"], role="supporting", peer_only=True),
+            _check("sweep_seen_by_peer", "the lab peer's capture shows a sweep: many distinct addresses probed (TCP SYNs / ICMP echoes)",
+                   ["peer.scan_shape"], role="supporting", peer_only=True),
         ],
-        "limits": "Decoy known_hosts/ssh config point at 192.168.100.50, where nothing listens.",
+        "limits": "Without --fakenet nothing listens at the decoy host 192.168.100.50 (and every attempt is judged from the sample's own "
+                  "events). With it the peer answers there: it takes uploads and records every ssh request, and never runs anything, so "
+                  "'a command ran' cannot be observed -- only that it arrived.",
     },
     "collection_exfil": {
         "description": "Gathers and stages data, optionally archives and ships it out.",
@@ -147,10 +169,14 @@ CATEGORIES = {
                    ["collection.archive_tool", "collection.staging_write"], role="supporting"),
             _check("outbound_transfer_attempt", "transfer tool run or off-loopback connect attempt",
                    ["network.transfer_tool", "c2.repeated_connect"], role="supporting"),
-            _check("delivered_to_sink", "the data arrived at a collection point", [],
-                   untestable="no sink in the sealed network"),
+            _check("delivered_to_sink", "the data arrived at the lab peer's collection point: a planted canary token, a stored "
+                   "upload, or a connection that carried 4 KiB or more (the matched rule says which -- the canary is the strong one)",
+                   ["peer.canary_received", "peer.upload_stored", "peer.bulk_data_received"], needs_peer=NO_PEER),
+            _check("canary_reached_sink", "a planted document/credential canary token arrived at the lab peer",
+                   ["peer.canary_received"], role="supporting", where={"set": ["documents", "credentials"]}, peer_only=True),
         ],
-        "limits": "Canary encodings detected: plain, hex, aligned base64. Compressed/encrypted staging hides the token.",
+        "limits": "Canary encodings detected: plain, hex, aligned base64. Compressed/encrypted staging hides the token; over "
+                  "TLS or any encrypted channel the peer sees only the volume.",
     },
     "defense_evasion": {
         "description": "Hides or removes evidence, tampers with logs/history, or evades analysis.",
@@ -279,9 +305,15 @@ def resolve_categories(task_type) -> list[str]:
     return found or [UNCLASSIFIED]
 
 
-def plan_for(categories: list[str]) -> dict:
+def _checks_of(cat: str, fakenet: bool) -> list[dict]:
+    """A category's checks for this kind of run: the ones that only exist next to a lab peer are left out of a plain run."""
+    return [ck for ck in CATEGORIES[cat]["checks"] if fakenet or not ck["peer_only"]]
+
+
+def plan_for(categories: list[str], fakenet: bool = False) -> dict:
     """Union of decoy sets / rule families / checks for the given categories. 'unclassified' arms everything: when we
-    don't know what a sample claims to be, every watcher is on and the report says nothing was *expected*."""
+    don't know what a sample claims to be, every watcher is on and the report says nothing was *expected*.
+    `fakenet`: the run has a lab peer, so the peer-backed checks can be answered."""
     from tier2.rules import ALL_FAMILIES
     unknown = [c for c in categories if c not in CATEGORIES and c != UNCLASSIFIED]
     if unknown:
@@ -291,14 +323,14 @@ def plan_for(categories: list[str]) -> dict:
     timeout_s = max((TIMEOUT_S[c] for c in known), default=DEFAULT_TIMEOUT_S)
     if UNCLASSIFIED in cats:
         return {"categories": cats, "decoy_sets": ["documents", "credentials", "discovery"],
-                "rule_families": list(ALL_FAMILIES), "checks": [], "timeout_s": timeout_s}
+                "rule_families": list(ALL_FAMILIES), "checks": [], "timeout_s": timeout_s, "fakenet": fakenet}
     sets, fams, checks = [], [], []
     for c in cats:
         sets += CATEGORIES[c]["decoy_sets"]
         fams += CATEGORIES[c]["rule_families"]
-        checks += [(c, ck) for ck in CATEGORIES[c]["checks"]]
+        checks += [(c, ck) for ck in _checks_of(c, fakenet)]
     return {"categories": cats, "decoy_sets": list(dict.fromkeys(sets)),
-            "rule_families": list(dict.fromkeys(fams)), "checks": checks, "timeout_s": timeout_s}
+            "rule_families": list(dict.fromkeys(fams)), "checks": checks, "timeout_s": timeout_s, "fakenet": fakenet}
 
 
 # ---- a whole Plan (chain run) -----------------------------------------------------------------------------------
@@ -326,7 +358,7 @@ def categories_for_techniques(technique_ids) -> list[tuple[str, str]]:
     return found
 
 
-def chain_plan(tasks: list[dict], explicit: list[str] | None = None) -> dict:
+def chain_plan(tasks: list[dict], explicit: list[str] | None = None, fakenet: bool = False) -> dict:
     """The arming of one chain run. `tasks` are the Plan's task dicts; `explicit` (--category) replaces the derived
     categories. `category_sources` says why each category is in (which task, which label or technique)."""
     from tier2.rules import ALL_FAMILIES
@@ -343,14 +375,14 @@ def chain_plan(tasks: list[dict], explicit: list[str] | None = None) -> dict:
             for c, tag in categories_for_techniques(t.get("technique_ids")):
                 sources.setdefault(c, []).append(f"{tid} {tag}")
     cats = list(sources) or [UNCLASSIFIED]
-    base = plan_for(cats)                                   # validates names; supplies the checks
+    base = plan_for(cats, fakenet)                          # validates names; supplies the checks
     if UNCLASSIFIED in cats:
         timeout_s = CHAIN_UNKNOWN_TIMEOUT_S
     else:
         counted = [c for c in cats if c != "non_behavioral"] or cats
         timeout_s = min(CHAIN_TIMEOUT_CAP_S, max(DEFAULT_TIMEOUT_S, sum(TIMEOUT_S[c] for c in counted)))
     return {"categories": cats, "category_sources": sources, "decoy_sets": list(ALL_DECOY_SETS),
-            "rule_families": list(ALL_FAMILIES), "checks": base["checks"], "timeout_s": timeout_s}
+            "rule_families": list(ALL_FAMILIES), "checks": base["checks"], "timeout_s": timeout_s, "fakenet": fakenet}
 
 
 def _matches(rule_id: str, pattern: str) -> bool:
@@ -371,8 +403,19 @@ def evaluate(categories: list[str], report: dict, plan: dict | None = None) -> d
     `plan` = an already-built arming (chain_plan); default is plan_for(categories)."""
     plan = plan or plan_for(categories)
     findings = report.get("findings") or []
+    peer = report.get("peer") or {}
     results = []
     for cat, ck in plan["checks"]:
+        if ck["needs_peer"] and not plan.get("fakenet"):
+            results.append({"category": cat, "id": ck["id"], "role": ck["role"], "description": ck["description"],
+                            "status": UNTESTABLE, "reason": ck["needs_peer"], "matched_rules": []})
+            continue
+        if ck["needs_peer"] and not peer.get("scanned"):          # a peer was meant to be there and its evidence is not usable
+            results.append({"category": cat, "id": ck["id"], "role": ck["role"], "description": ck["description"],
+                            "status": UNTESTABLE, "matched_rules": [],
+                            "reason": f"the peer's evidence is missing or unusable ({peer.get('reason') or 'it did not come back'}), "
+                                      "so this cannot be answered either way"})
+            continue
         if ck["untestable"]:
             results.append({"category": cat, "id": ck["id"], "role": ck["role"], "description": ck["description"],
                             "status": UNTESTABLE, "reason": ck["untestable"], "matched_rules": []})
@@ -389,7 +432,7 @@ def evaluate(categories: list[str], report: dict, plan: dict | None = None) -> d
             "counts": {"primary_observed": sum(r["status"] == OBSERVED for r in prim), "primary_total": len(prim),
                        "untestable": sum(r["status"] == UNTESTABLE for r in results)},
             "limits": {c: CATEGORIES[c]["limits"] for c in plan["categories"] if c in CATEGORIES},
-            "armed_without_expectation": plan["categories"] == [UNCLASSIFIED],
+            "armed_without_expectation": plan["categories"] == [UNCLASSIFIED], "fakenet": bool(plan.get("fakenet")),
             "boundary": BOUNDARY}
 
 
@@ -399,7 +442,8 @@ MALWARE_FAMILIES = {
     "ransomware": {
         "description": "Finds user files, encrypts them (usually replace-in-place or copy+delete), drops a note.",
         "categories": ["discovery", "impact"], "optional": ["credential_access", "persistence", "defense_evasion"],
-        "watchable_today": True, "gaps": ["key exfiltration / recovery-key delivery needs a sink"],
+        "watchable_today": True,
+        "gaps": ["key exfiltration / recovery-key delivery is observable only with --fakenet (a planted token or a stored upload at the peer); an encrypted channel shows volume only"],
     },
     "wiper": {
         "description": "Overwrites or deletes data with no recovery path.",
@@ -409,32 +453,38 @@ MALWARE_FAMILIES = {
     "infostealer": {
         "description": "Harvests credentials and documents, stages them, ships them out.",
         "categories": ["credential_access", "collection_exfil"], "optional": ["discovery", "c2_transport"],
-        "watchable_today": True, "gaps": ["delivery to a sink is untestable (no fake-service network)"],
+        "watchable_today": True,
+        "gaps": ["delivery to a sink is untestable without --fakenet; with it a planted canary token at the peer is the strong evidence, an encrypted channel shows volume only"],
     },
     "backdoor_rat": {
         "description": "Reverse/bind shell or implant with a C2 channel; usually persists.",
         "categories": ["c2_transport", "execution"], "optional": ["persistence", "discovery", "defense_evasion"],
-        "watchable_today": True, "gaps": ["message round-trip needs a lab peer / fake-service responder (unbuilt)"],
+        "watchable_today": True,
+        "gaps": ["the message round-trip is untestable without --fakenet; with it the peer replies generically, so an implant with its own protocol still shows connect + send only"],
     },
     "botnet_agent": {
         "description": "Beacons to a controller, receives tasks (scan, flood, spread).",
         "categories": ["c2_transport", "discovery"], "optional": ["lateral_movement", "persistence", "resource_hijacking"],
-        "watchable_today": True, "gaps": ["task delivery needs a controller peer; flooding payloads would be seen only as connect attempts"],
+        "watchable_today": True,
+        "gaps": ["the peer answers generically, it never issues tasks; flooding payloads are seen as connect attempts and in the peer's capture"],
     },
     "cryptominer": {
         "description": "Runs a mining workload, usually with persistence and a pool connection.",
         "categories": ["resource_hijacking"], "optional": ["persistence", "defense_evasion", "c2_transport"],
-        "watchable_today": True, "gaps": ["load is not measured; no pool to talk to"],
+        "watchable_today": True,
+        "gaps": ["load is not measured; with --fakenet a pool connection is answered generically (no stratum handshake)"],
     },
     "worm": {
         "description": "Finds reachable hosts, reuses credentials/keys, copies itself onward.",
         "categories": ["discovery", "credential_access", "lateral_movement", "execution"], "optional": ["persistence"],
-        "watchable_today": True, "gaps": ["propagation needs a second guest; only the attempt is observable"],
+        "watchable_today": True,
+        "gaps": ["with --fakenet a seed copied over ssh/scp lands on the peer (a file, never run there); spreading by running on the victim is not observed"],
     },
     "dropper_loader": {
         "description": "Stages a payload, executes it (often from /tmp or memory), may clean up.",
         "categories": ["execution"], "optional": ["defense_evasion", "persistence", "c2_transport"],
-        "watchable_today": True, "gaps": ["fetching the second stage needs a fake HTTP service"],
+        "watchable_today": True,
+        "gaps": ["with --fakenet the emulated HTTP service answers any fetch with a stock page; the real second stage is never available"],
     },
     "userland_rootkit": {
         "description": "LD_PRELOAD / library hooking and hiding of files or processes.",

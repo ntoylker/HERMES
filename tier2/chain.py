@@ -306,6 +306,21 @@ def task_states(chain: dict, log: dict, timed_out: bool) -> list[dict]:
 
 # ---- the report every run writes --------------------------------------------------------------------------------
 
+def fakenet_section(result: dict) -> dict:
+    """The peer part of a run report: whether the run had a fake network, what was established before the sample started, and a
+    summary of what the peer saw. {"enabled": False} for a plain run."""
+    if not result.get("fakenet"):
+        return {"enabled": False}
+    proof = result.get("fakenet_proof") or {}
+    peer = result.get("peer") or {}
+    return {"enabled": True, "peer_domain": proof.get("peer_domain"), "peer_ip": proof.get("peer_ip"),
+            "containment_proof": {k: proof.get(k) for k in ("domains", "peer_net", "peer_no_egress", "sample_route", "probe", "lab_key")
+                                  if k in proof},
+            "peer_evidence_pulled": bool(result.get("peer_done")), "peer_error": result.get("peer_error"),
+            "peer_analysed": peer.get("scanned"), "peer_saw": peer.get("summary"), "caveats": peer.get("caveats") or [],
+            "peer_done": result.get("peer_done")}
+
+
 def _caveats(outcome: str, result: dict, log: dict, tasks: list[dict], chain_mode: bool) -> list[str]:
     notes = list(result.get("notes") or [])
     if result.get("rules_error"):
@@ -388,6 +403,7 @@ def run_report(*, mode: str, outcome: str, run_dir: Path, evidence_dir: Path, st
                     "evidence_truncated": result.get("evidence_truncated"), "target_runtime_s": result.get("target_runtime_s"),
                     "exit_code": result.get("exit_code"), "timed_out": result.get("timed_out"),
                     "perf_buffer_pages": result.get("perf_buffer_pages")},
+        "fakenet": fakenet_section(result),
         "categories": oracle.get("categories"), "category_sources": oracle.get("category_sources"),
         "decoy_sets": oracle.get("decoy_sets"), "rule_families": oracle.get("rule_families"),
         "signals": result.get("signals"), "helpers": result.get("helpers"), "helper_signals": result.get("helper_signals"),

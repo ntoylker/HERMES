@@ -866,9 +866,33 @@ def analyze_evidence(evidence_dir: Path, families=None) -> dict:
                                      if isinstance(f, dict) and f.get("path") and f.get("set")}
         except (OSError, ValueError, AttributeError, TypeError):
             pass
-    report = analyze_events(load_events(evidence_dir / "events.jsonl"), target, families, decoy)
+    events = load_events(evidence_dir / "events.jsonl")
+    report = analyze_events(events, target, families, decoy)
+    if (evidence_dir / "peer").is_dir():
+        _add_peer_findings(report, evidence_dir, events)
     (evidence_dir / REPORT_NAME).write_text(json.dumps(report, indent=1, ensure_ascii=False))
     return report
+
+
+def _add_peer_findings(report: dict, evidence_dir: Path, events: list[dict]) -> None:
+    """A --fakenet run pulled the peer VM's evidence into <evidence>/peer/: add what the peer saw (tier2/fakenet/peer_rules.py) to the
+    findings, as the sample's. Never fatal: if the peer analysis fails the report says so, and the checks that need the peer become
+    untestable instead of 'not observed'."""
+    try:
+        from tier2.fakenet import peer_rules
+        try:
+            done = json.loads((evidence_dir / "done.json").read_text())
+        except (OSError, ValueError):
+            done = None
+        peer = peer_rules.analyze(evidence_dir, events, done)
+    except Exception as exc:
+        report["peer"] = {"scanned": False, "reason": f"the peer analysis failed: {type(exc).__name__}: {exc}", "summary": {}, "caveats": []}
+        return
+    for f in peer["findings"]:
+        f["actor"] = SAMPLE
+        report["findings"].append(f)
+    report["signals"] = sorted(set(report["signals"]) | {f["rule_id"] for f in peer["findings"]})
+    report["peer"] = {"scanned": peer["scanned"], "reason": peer["reason"], "summary": peer["summary"], "caveats": peer["caveats"]}
 
 
 def main() -> None:

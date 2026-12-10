@@ -499,13 +499,17 @@ class Profiles(unittest.TestCase):
             known |= {f.__name__ for f in fam}
         # Cheap guard against typos: a prefix/exact id must start with a namespace some rule actually emits.
         namespaces = ("file.", "network.", "process.", "impact.", "decoy.", "persistence.", "evasion.", "privesc.",
-                      "discovery.", "credential_access.", "lateral.", "collection.", "c2.", "resource.", "tracee.signature.")
+                      "discovery.", "credential_access.", "lateral.", "collection.", "c2.", "resource.", "tracee.signature.",
+                      "peer.")
         for name, c in P.CATEGORIES.items():
             for ck in c["checks"]:
                 for pat in ck["any_of"]:
                     self.assertTrue(pat.startswith(namespaces), f"{name}.{ck['id']}: {pat}")
                     if pat.startswith("tracee.signature."):
                         self.assertIn(pat.rsplit(".", 1)[1], R.SIGNATURE_EVENTS, pat)
+                    if pat.startswith("peer."):
+                        from tier2.fakenet import peer_rules
+                        self.assertIn(pat, peer_rules.RULE_IDS, f"{name}.{ck['id']}: no such peer rule")
 
     def test_families_reference_real_categories(self):
         for name, f in P.MALWARE_FAMILIES.items():
