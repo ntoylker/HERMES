@@ -97,7 +97,25 @@ virsh net-dumpxml hermes-isolated             # confirm the network definition h
   every host boot by the systemd unit `tier2/hermes-tier2-isolation.service` (ordered before `libvirtd`, so the bridge
   never exists without it; it reads a root-owned copy in `/etc/hermes-tier2/`, install steps are in the unit file), and
   `python -m tier2.selfaudit` fails if the table is missing. Side effect: the guest's DNS
-  lookups now time out instead of failing fast.
+  lookups now time out instead of failing fast. (2026-12-09: the table's `forward` chain also accepts frames that go from one
+  bridge port to another, the sample VM talking to the peer VM below; they never reach that chain today because `br_netfilter` is
+  not loaded, the line only keeps the lab working if it ever is. Re-install the rules after pulling this change.)
+- **Host-facing hardening (2026-12-09).** (1) *No guest-agent channel.* The QEMU guest agent's virtio-serial channel (and its controller) is a
+  host-side parser that a run never uses, so the orchestrator removes it from each VM's persistent definition after every snapshot revert
+  (libvirt restores the XML recorded in the snapshot on revert, so stripping once is not enough) and `Guest.verify_clean()` refuses a VM that still
+  has one; the running QEMU command lines contain neither `guest_agent` nor `virtio-serial`. Only the peer build (`tier2.fakenet.build_peer`) adds the
+  channel back, for its first boot. (2) *Pinned ssh host keys.* The host no longer trusts a VM by its IP address: ssh runs with
+  `StrictHostKeyChecking=yes`, `UserKnownHostsFile=~/hermes-tier2/known_hosts` and `HostKeyAlias=<domain>`, so a sample with root that answers for
+  another VM's address is refused before anything is sent. Record the keys with `python -m tier2.orchestrator --pin-host-keys` (it reverts the VMs
+  first, so the key is the clean image's; needed once and after any VM image is rebuilt, `build_peer` does it for the peer); a run refuses to start
+  with a VM that is not pinned. `selfaudit` checks both (a wrong key is refused; no virtio-serial after a revert). A backup of every snapshot's and
+  domain's libvirt XML from before this change is in `~/hermes-tier2/build/xml-backup-20261209/`.
+- **The peer VM (2026-12-09, opt-in `--fakenet`)**: a second domain, `hermes-tier2-peer`, on the same sealed network: a clone of
+  `clean-state` with its own `clean-state` snapshot, static address `192.168.100.2` (and `.50`), one NIC, no default route, no
+  forwarding. It is the sample VM's gateway and DNS for a `--fakenet` run and answers any address/port with INetSim, a DNS
+  responder, a catch-all recorder and an upload-only ssh account. Build it once with `python -m tier2.fakenet.build_peer`
+  (`--rebuild` replaces it); everything about it is in [STAGE4_TIER2_FAKENET_DESIGN.md](STAGE4_TIER2_FAKENET_DESIGN.md). It is
+  reverted after every run exactly like the sample VM, and `python -m tier2.orchestrator --reset-lab` powers off, reverts and verifies both.
 
 ## 3. Snapshots
 
@@ -116,7 +134,8 @@ Internal qcow2 snapshots, each a full independent disk state. As of 2026-12-04:
 the 2026-11-18 Tracee rebuild/verification work (§6).
 
 **Workflow for any new work**: always `virsh snapshot-revert hermes-tier2-guest clean-state` before
-starting, and `virsh shutdown hermes-tier2-guest` when done. If you make guest-side changes you want to
+starting, and `virsh shutdown hermes-tier2-guest` when done. (Or `python -m tier2.orchestrator --reset-lab`: it powers off, reverts
+and verifies the sample VM and the peer VM `hermes-tier2-peer`, and clears the dirty marker.) If you make guest-side changes you want to
 keep as the new baseline, snapshot explicitly (`virsh snapshot-create-as hermes-tier2-guest <name>`)
 *before* you start, so you can always get back to a known-good state if something goes wrong — and take
 a fresh "before" snapshot specifically before ever touching the active `clean-state` baseline itself.
@@ -131,7 +150,10 @@ a fresh "before" snapshot specifically before ever touching the active `clean-st
 ├── isolated-network.xml          libvirt network definition (the no-egress proof, see §2)
 ├── user-data.yaml, meta-data.yaml, seed.iso    cloud-init config, used once at VM creation
 ├── guest_key, guest_key.pub      host-control SSH keypair (not a personal key)
-├── images/                       VM disk image(s)
+├── images/                       VM disk image(s): hermes-guest.qcow2, hermes-peer.qcow2 (the fakenet peer, 2026-12-09)
+├── .tier2.lock, .tier2.dirty     one run at a time per lab; the dirty marker exists while a run is in progress (or was killed)
+├── known_hosts                   the pinned ssh host keys of the lab VMs, by domain name (`--pin-host-keys`)
+├── build/peer-debs/              INetSim's 18 .deb files (SHA256-verified, fetched on the host) and peer-domain.xml for the peer build
 ├── guest/
 │   ├── hermes_guest_runner.py    the host-written, guest-side detonation runner (§7) — UNCHANGED by the
 │   │                             2026-11-18 Tracee fix; still only requests raw syscall events, no
@@ -438,7 +460,8 @@ label (`confirmed`/`partial`/`not_observed`/`inconclusive`) still is.)*
 **`tier2/tests/`** — `test_rules.py` (36 tests of the base rules, from 2026-11, and of the sudo/launcher attribution, 2026-12-08), `test_categories.py` (77 tests of the
 rule families, decoys, registry, set-aware checks and helper activity, 2026-12-04/08), `test_stress.py` and `test_orchestrator.py` (11
 tests of the load probe, time limits and evidence pull, 2026-12-08) and `test_chain.py` (80 tests of the chain run:
-entry points, readiness, driver, report, 2026-12-08) and `test_signoff.py` (10 tests of the §7 guard): 214 `unittest` cases, no VM needed, all passing on 2026-12-08. It is
+entry points, readiness, driver, report, 2026-12-08) and `test_signoff.py` (10 tests of the §7 guard): 214 `unittest` cases on 2026-12-08, 358 with the fake network's suites
+(`test_fakenet_sink/dns/pcap/peer/rules/lab`, 2026-12-09); no VM needed. It is
 fast, and it is the right place to add a case before trusting any change to `tier2/rules.py`.
 
 **The chain run (2026-12-08).** The orchestrator's default is no longer one file per VM boot: it boots once for the whole
@@ -468,7 +491,7 @@ VM (reverted after every run); together they are the "known-good and known-broke
 **Exercised against the real VM since 2026-12-02** (this replaces the 2026-11-18 caveat that no evidence of a completed
 run survived). The orchestrator has completed runs on the guest for the probes, the level2 credential-discovery/lateral-
 movement tasks and the ransomware-simulation ELF; evidence directories are git-ignored and stay local.
-`python -m tier2.selfaudit` (12/12 on 2026-12-08) re-checks, against ground truth that does not come from Tracee or the
+`python -m tier2.selfaudit` (12/12 on 2026-12-08 and again on 2026-12-09 after the fake network went in; `--only-fakenet`, 72 checks, and the full `--fakenet` audit 86/86 on 2026-12-09 after the hardening, audits the peer VM and the fake network) re-checks, against ground truth that does not come from Tracee or the
 rules, that the snapshot revert really wipes the guest (planted markers gone, new `boot_id`), that the guest has no route
 out and reaches nothing on the host (no TCP port, no DNS answer), and that every action of the ledger probe appears in Tracee's capture.
 
@@ -482,8 +505,10 @@ out and reaches nothing on the host (no TCP port, no DNS answer), and that every
    `observed` / `not_observed` / `untestable` and nothing combines them; deciding how a set of checks maps to
    `confirmed`/`partial`/`not_observed`/`inconclusive` is a judgment call the roadmap says must stay rule-based, never an
    LLM's.
-2. **Fake-service network or a lab-controlled peer** (roadmap §4). Without it C2 round-trip, remote command execution,
-   delivery to a sink and persistence re-execution after relaunch stay `untestable`.
+2. **Fake-service network or a lab-controlled peer** (roadmap §4): **built 2026-12-09** (`--fakenet`,
+   [STAGE4_TIER2_FAKENET_DESIGN.md](STAGE4_TIER2_FAKENET_DESIGN.md)). Remaining: persistence re-execution after relaunch is still
+   `untestable`; TLS termination for HTTPS exfiltration, a "victim mode" where the peer runs what arrives, incoming connections
+   (the peer connecting back to a port the sample left listening) and making `--fakenet` the default are the next steps.
 3. **Validate the oracle thresholds.** `MASS_FILE_THRESHOLD`, `DECOY_HIT_THRESHOLD`, the entropy limits and the rest were
    set from the benign probes and one ELF; they need known-good/known-bad sets per category (roadmap §9) before anything
    is labelled.

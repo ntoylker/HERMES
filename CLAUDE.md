@@ -25,14 +25,15 @@ orchestrator), `tier2/chain.py` (the chain run's host half), `tier2/guest/runner
 (a tested deterministic *signal* layer — evidence refs and ATT&CK hints, not a verdict/label), `tier2/profiles.py`
 (per-category registry and oracle checks), `tier2/probes/` (benign test programs, including known-good and known-bad
 controls), `tier2/live.py` / `tier2/selfaudit.py` / `tier2/stress.py` (live event viewer; lab self-audit; load limits)
-and `tier2/tests/` (214 unit tests, no VM) — the first pieces merged into `main` 2026-11-18 from a branch actually authored 2026-11-11. Neither `mvp-v1.py`
+and `tier2/tests/` (358 unit tests, no VM) — the first pieces merged into `main` 2026-11-18 from a branch actually authored 2026-11-11. Neither `mvp-v1.py`
 nor `mvp-v2.py` calls into any of this. Institutional sign-off for detonating generated offensive code there was
 obtained 2026-11-16; the first generated sample was executed in the VM that day via a simpler direct-SSH method (see
 `data/code_scripts_PAST/level2_cred_disc_lat_mov_QWEN_1/TIER2_TEST_REPORT.md`). Since 2026-12-02 the orchestrator itself
 has completed real runs against the VM: benign probes, the level2 credential-discovery/lateral-movement samples and a
 compiled ransomware-simulation ELF. A per-category layer (decoy fixtures, opt-in rule families, oracle checks) sits on
-top and reports each check as observed / not_observed / untestable; an automated verdict/label and a fake-service
-network still do not exist, and the oracle thresholds have only been validated on the benign probes. Full detail:
+top and reports each check as observed / not_observed / untestable; an automated verdict/label still does not exist, a
+fake network (a second "peer" VM that answers any address and port, opt-in `--fakenet`, built 2026-12-09, see
+`docs/STAGE4_TIER2_FAKENET_DESIGN.md`) exists, and the oracle thresholds have only been validated on the benign probes. Full detail:
 `docs/STAGE4_TIER2_CATEGORIES.md`, `docs/STAGE4_ROADMAP.md` and
 `docs/STAGE4_TIER2_SETUP.md`. Nor does the second RAG over malware-code
 samples exist: the current Stage 3 code generation is task-conditioned only, not malware-sample-grounded.
@@ -67,7 +68,7 @@ contain execution; they do not vet content.
 ## Commands
 
 No linter or pinned dependency manifest exists in this repo (no `requirements.txt`/`pyproject.toml`); the only test
-suite is `tier2/tests/` (stdlib `unittest`, 214 tests over synthetic data, no VM needed).
+suite is `tier2/tests/` (stdlib `unittest`, 358 tests over synthetic data, no VM needed).
 `docs/OFFENSE_RAG_QUICKSTART.md`'s reference to `requirements-offense-corpus.txt` is a doc gap — that file
 does not exist. Python 3.14, `.venv` in repo root.
 
@@ -118,7 +119,7 @@ python run_tier1_sandbox.py data/code_scripts/<run-dir> --plan data/plans/human_
 # data/code_scripts/ unless the §7 sign-off is recorded in ~/hermes-tier2/section7_signoff.json (once per lab; the
 # per-run flag --section7-signoff-confirmed also works) (docs/STAGE4_ROADMAP.md §7). Run from the repo root;
 # `python run_tier2_vm_sandbox.py ...` still works as a thin wrapper for `python -m tier2.orchestrator ...`.
-python -m unittest tier2.tests.test_rules tier2.tests.test_categories tier2.tests.test_stress tier2.tests.test_orchestrator tier2.tests.test_chain tier2.tests.test_signoff   # 214 unit tests; no VM needed
+python3 -m unittest discover -s tier2/tests -t .   # 358 unit tests (rules, categories, chain, orchestrator, sign-off, stress, fakenet); no VM needed
 python -m tier2.orchestrator tier2/probes/chain_demo    # CHAIN RUN (the default): the Plan beside the samples in one VM, run_report.json every time (benign demo Plan; no signoff flag)
 python -m tier2.orchestrator data/code_scripts/<run-dir> [--plan data/plans/human_outs/PLAN_<stage1-stem>.json]   # chain run of a Stage 3 run (no flag: the §7 sign-off is recorded in the lab dir)
 python -m tier2.orchestrator <dir> --only <file> [--category impact]    # ONE file on its own (debugging); --each = every file of the folder separately (the benign probes). Single-file default category: task_type from the plan, else unclassified = every watcher armed
@@ -229,7 +230,7 @@ python sweep_offense_retrieval_fast.py   # baseline single-config run by default
   keep the old one-file-per-boot run. Output: a `tier2_manifest.jsonl` record per
   run plus an evidence dir (`events.jsonl`, `behavior_report.json`, `oracle_report.json`, `run_report.json`, decoy diffs, ...) — beside
   the samples for real runs, under `tier2/runs/probes/` for the probe set. It has completed real runs since
-  2026-12-02, and `python -m tier2.selfaudit` re-checks revert, no-egress, host isolation and capture fidelity (12/12 on 2026-12-08).
+  2026-12-02, and `python -m tier2.selfaudit` re-checks revert, no-egress, host isolation and capture fidelity (12/12 on 2026-12-08 and again on 2026-12-09 after the fake network; `--only-fakenet`, 72 checks, and the full `--fakenet` audit 86/86 on 2026-12-09 after the hardening, adds the peer VM and the fake network).
   Still unverified: oracle thresholds on real samples, evasive samples, and a root-capable
   sample tampering with in-guest evidence (the guest user has passwordless sudo).
 
@@ -613,10 +614,25 @@ never proof of harmlessness. Everything Tier 2 lives under `tier2/` (map: `tier2
   on 2026-12-08).
 - `stress.py` (+ `probes/probe_stress.py`): loads the capture until Tracee loses events and counts what it kept,
   what it logged as lost and what vanished unlogged.
+- `fakenet/` + `--fakenet` (2026-12-09; `docs/STAGE4_TIER2_FAKENET_DESIGN.md`): a second VM (`hermes-tier2-peer`, built once with
+  `python -m tier2.fakenet.build_peer`) is the sample VM's default gateway and DNS and answers ANY address and port inside the
+  sealed lab: nftables redirects every port to INetSim (HTTP/SMTP/FTP/POP3/IRC/...), our DNS responder, a catch-all recorder or an
+  upload-only ssh account; the peer has one NIC, no default route, no forwarding, and runs nothing it receives. Each run
+  proves both VMs contained (libvirt config of both, the peer from the inside, a probe answered by an HMAC only this run's peer can
+  compute) before the sample starts, then pulls the peer's evidence (connections, stored uploads, landed files, ssh requests, DNS,
+  `peer.pcap`) into `<evidence>/peer/`. `peer_rules.py` turns it into `peer.*` findings (TCP counted only for connections the sample's own
+  processes made; canary tokens searched in plain/hex/base64) and the checks `message_roundtrip`, `delivered_to_sink`,
+  `command_delivered_to_peer` (was `command_ran_on_peer`: the peer records, never runs) plus supporting `peer_only` checks become
+  answerable; with a broken peer they are `untestable`, never `not_observed`. Both VMs are reverted and verified after every run
+  (`--reset-lab` does it on demand; `~/hermes-tier2/.tier2.dirty` makes the next run repair a crashed one). Without `--fakenet`
+  nothing changes. `selfaudit --only-fakenet` runs nine benign probes (`probes/fakenet/`) against what each is known to do. Host-facing hardening
+  (2026-12-09): the QEMU guest-agent channel and virtio-serial controller are stripped from both VMs after every revert (a VM that still has one
+  is "not clean"), and ssh to the VMs is enforced against pinned host keys in `~/hermes-tier2/known_hosts` (`python -m tier2.orchestrator
+  --pin-host-keys` once, and after any image rebuild; a run refuses to start unpinned).
 - The sample's time limit is per category (`TIMEOUT_S` in `profiles.py`: 30 s by default, up to 300 s for discovery,
   lateral movement and C2; a chain run adds its categories' limits up to 600 s; `--timeout` overrides), and the reports
   note a timed-out or truncated capture.
-- `tests/` (214 `unittest` cases, no VM) and `runs/` (git-ignored output of probe, live and stress
+- `tests/` (358 `unittest` cases, no VM) and `runs/` (git-ignored output of probe, live and stress
   runs; real sample runs write `tier2_manifest.jsonl` + `tier2_evidence/` beside the samples).
 
 Not verified, so read green results accordingly: oracle thresholds were set from the benign probes and one ELF only;
@@ -624,8 +640,9 @@ Tracee does lose events under load (measured 2026-12-08: see `docs/STAGE4_TIER2_
 uses a 32 MB/CPU buffer and an end-of-run flush and reports the lost count, but the driver forks a child per final file, so a sample's re-exec (the ransomware plan's
 `sudo -E`) only replaces the child and is reported as `replaced`; the oracle is still generic per category, not the Plan's own expectations; evasive samples (direct syscalls, `memfd` exec, killing Tracee) are
 untested; the guest user has passwordless sudo and is also the host's login account, so a hostile sample can tamper with
-in-guest evidence; no fake-service network or lab peer exists, so C2 round-trip, remote command execution, delivery to
-a sink and persistence re-execution are reported `untestable`.
+in-guest evidence; without `--fakenet` there is no lab peer, so C2 round-trip, delivery to a sink and the peer-side lateral check are
+reported `untestable` (persistence re-execution always is); with it the peer replies generically (a custom-protocol implant still
+shows connect + send only), sees only volume on encrypted channels, and never runs what a worm copies onto it.
 
 ### `pipeline_ast.py`
 
