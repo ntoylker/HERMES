@@ -31,6 +31,7 @@ if __package__ in (None, ""):   # allow `python tier2/orchestrator.py`
 from tier2 import chain as tier2_chain
 from tier2 import profiles as tier2_profiles
 from tier2 import rules as tier2_rules
+from tier2.fakenet import host as fnhost
 from validate_scripts import _load_stage2_plan, _resolve_candidates
 
 PKG_DIR = Path(__file__).resolve().parent       # mvp/tier2/
@@ -59,6 +60,7 @@ MAX_EVIDENCE_BYTES = 256 * 1024 * 1024    # cap on what is pulled back from a (p
 SMALL_FILE_BYTES = 4 * 1024 * 1024        # files up to this size come out of their own reserve, so one huge
 SMALL_RESERVE_BYTES = 16 * 1024 * 1024    # events.jsonl cannot crowd out done.json and the other reports
 LIBVIRT_URI = "qemu:///system"
+DIRTY_FILENAME = ".tier2.dirty"             # present while a run is (or was, if the orchestrator died) in progress: the lab may not be clean
 
 
 class HostError(Exception):
@@ -138,34 +140,73 @@ def _preflight(args) -> dict:
         raise HostError(f"network '{args.network}' has a <forward> element: it can route off-host")
     if not Path(args.lab_dir / "guest_key").is_file():
         raise HostError(f"missing guest SSH key {args.lab_dir / 'guest_key'}")
-    return {"domain_state_at_start": state, "network": args.network, "network_has_forward": False}
+    forbidden = fnhost.domain_facts(_virsh, args.domain)["forbidden_devices"]
+    if forbidden:
+        raise HostError(f"{args.domain} has host-facing devices ({forbidden}): shared folders / passthrough would reach the host")
+    info = {"domain_state_at_start": state, "network": args.network, "network_has_forward": False}
+    if getattr(args, "fakenet", False):
+        if args.peer_snapshot not in _virsh("snapshot-list", args.peer_domain, "--name").stdout.split():
+            raise HostError(f"snapshot '{args.peer_snapshot}' does not exist on the peer {args.peer_domain} (build it: python -m tier2.fakenet.build_peer)")
+        try:
+            fnhost.check_pair(_virsh, args.domain, args.peer_domain, args.network)
+        except fnhost.FakenetError as exc:
+            raise HostError(str(exc))
+        info.update(peer_domain=args.peer_domain, peer_domain_state_at_start=_virsh("domstate", args.peer_domain).stdout.strip())
+    return info
 
 
 class Guest:
-    def __init__(self, args):
+    """One VM of the lab, driven over SSH. The sample VM (DHCP address found from libvirt's lease table) and, with
+    --fakenet, the peer VM (fixed address, its own snapshot and its own evidence directory) are both Guests."""
+
+    def __init__(self, args, *, domain: str | None = None, snapshot: str | None = None, static_ip: str | None = None,
+                 outdir: str = GUEST_OUTDIR, label: str = "guest"):
         self.args = args
-        self.ip: str | None = None
+        self.domain = domain or args.domain
+        self.snapshot = snapshot or getattr(args, "snapshot", None)
+        self.static_ip = static_ip
+        self.outdir = outdir
+        self.label = label
+        self.ip: str | None = static_ip
         self.ssh_opts = ["-i", str(args.lab_dir / "guest_key"), "-o", "StrictHostKeyChecking=no",
                          "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
                          "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 
     def reset(self) -> None:
         # Hard power-off then revert to the clean snapshot (a shut-off snapshot: next boot is a cold boot).
-        _virsh("destroy", self.args.domain, check=False)
-        _virsh("snapshot-revert", self.args.domain, self.args.snapshot)
+        _virsh("destroy", self.domain, check=False)
+        _virsh("snapshot-revert", self.domain, self.snapshot)
 
-    def boot(self, wait_s: int = 120) -> None:
-        _virsh("start", self.args.domain)
+    def verify_clean(self) -> str | None:
+        """None when the VM is powered off and on its clean snapshot; else what is wrong. Checked from libvirt, after a reset."""
+        state = _virsh("domstate", self.domain, check=False).stdout.strip()
+        if state != "shut off":
+            return f"{self.label} VM {self.domain} is '{state}', not shut off"
+        current = _virsh("snapshot-current", self.domain, "--name", check=False).stdout.strip()
+        if current != self.snapshot:
+            return f"{self.label} VM {self.domain} is on snapshot '{current}', not '{self.snapshot}'"
+        return None
+
+    def start(self) -> None:
+        _virsh("start", self.domain)
+
+    def wait_ready(self, wait_s: int = 120) -> None:
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
-            out = _virsh("domifaddr", self.args.domain, "--source", "lease", check=False).stdout
-            m = re.search(r"ipv4\s+(\d+\.\d+\.\d+\.\d+)/", out)
-            if m:
-                self.ip = m.group(1)
-                if self.ssh("true", timeout=10, check=False).returncode == 0:
-                    return
+            if self.static_ip:
+                self.ip = self.static_ip
+            else:
+                out = _virsh("domifaddr", self.domain, "--source", "lease", check=False).stdout
+                m = re.search(r"ipv4\s+(\d+\.\d+\.\d+\.\d+)/", out)
+                self.ip = m.group(1) if m else None
+            if self.ip and self.ssh("true", timeout=10, check=False).returncode == 0:
+                return
             time.sleep(2)
-        raise HostError(f"guest did not become reachable over SSH within {wait_s}s")
+        raise HostError(f"{self.label} VM did not become reachable over SSH within {wait_s}s")
+
+    def boot(self, wait_s: int = 120) -> None:
+        self.start()
+        self.wait_ready(wait_s)
 
     def ssh(self, remote_cmd: str, *, timeout: int, check: bool = True) -> subprocess.CompletedProcess:
         proc = subprocess.run(["ssh", *self.ssh_opts, f"{GUEST_USER}@{self.ip}", remote_cmd],
@@ -195,7 +236,7 @@ class Guest:
         # (a .jsonl at its last whole line), and the small reports still come through. True = something was cut.
         dest.mkdir(parents=True, exist_ok=True)
         cmd = ["ssh", *self.ssh_opts, f"{GUEST_USER}@{self.ip}",
-               f"sudo tar -C {GUEST_OUTDIR} --exclude=./work -cf - ."]
+               f"sudo tar -C {self.outdir} --exclude=./work -cf - ."]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         truncated, budget, reserve = False, MAX_EVIDENCE_BYTES, SMALL_RESERVE_BYTES
         try:
@@ -231,6 +272,101 @@ class Guest:
         return truncated
 
 
+def _peer_defined(args) -> bool:
+    return _virsh("domstate", getattr(args, "peer_domain", fnhost.DEFAULT_PEER_DOMAIN), check=False).returncode == 0
+
+
+class Lab:
+    """The VMs of one run: the sample VM and, with --fakenet, its peer. Reset and verification always act on the whole set, so a
+    failure with one VM can never leave the other running or dirty. `include_peer` adds the peer to a lab that is not using it
+    (the repair after a crash and --reset-lab clean both VMs whenever the peer exists)."""
+
+    def __init__(self, args, include_peer: bool = False):
+        self.args = args
+        self.sample = Guest(args, label="sample")
+        self.peer = None
+        if getattr(args, "fakenet", False) or include_peer:
+            self.peer = Guest(args, domain=getattr(args, "peer_domain", fnhost.DEFAULT_PEER_DOMAIN),
+                              snapshot=getattr(args, "peer_snapshot", fnhost.DEFAULT_PEER_SNAPSHOT), static_ip=fnhost.PEER_IP,
+                              outdir=fnhost.PEER_OUTDIR, label="peer")
+
+    @property
+    def guests(self) -> list[Guest]:
+        return [g for g in (self.sample, self.peer) if g is not None]
+
+    def reset_all(self) -> list[str]:
+        """Power every VM off and revert it to its clean snapshot, each in its own try, then check from libvirt that it is
+        shut off and on that snapshot. Returns the problems (empty = the whole lab is clean)."""
+        problems = []
+        for g in self.guests:
+            try:
+                g.reset()
+            except Exception as exc:
+                problems.append(f"{g.label} VM ({g.domain}): reset failed: {exc}")
+        for g in self.guests:
+            try:
+                bad = g.verify_clean()
+            except Exception as exc:
+                bad = f"{g.label} VM ({g.domain}): could not verify the reset: {exc}"
+            if bad:
+                problems.append(bad)
+        return problems
+
+
+def _mark_dirty(args, why: str) -> None:
+    try:
+        (args.lab_dir / DIRTY_FILENAME).write_text(json.dumps({"since": datetime.now(timezone.utc).isoformat(), "why": why}))
+    except OSError:
+        pass
+
+
+def _clear_dirty(args) -> None:
+    try:
+        (args.lab_dir / DIRTY_FILENAME).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def ensure_lab_clean(args) -> None:
+    """A dirty marker means an earlier run did not finish its clean-up (the orchestrator was killed, a revert failed). Reset
+    every VM of the lab -- the peer too, whenever it exists -- before anything else runs; refuse to run if that fails."""
+    path = args.lab_dir / DIRTY_FILENAME
+    if not path.exists():
+        return
+    try:
+        why = json.loads(path.read_text()).get("why")
+    except (OSError, ValueError):
+        why = "unreadable marker"
+    print(f"[lab] an earlier run left the lab marked dirty ({why}): resetting every VM first", file=sys.stderr)
+    problems = Lab(args, include_peer=_peer_defined(args)).reset_all()
+    if problems:
+        raise HostError("the lab was left dirty by an earlier run and could not be reset: " + "; ".join(problems))
+    _clear_dirty(args)
+
+
+def reset_lab(args) -> int:
+    """--reset-lab: power off and revert every VM (the peer too, if it exists), then verify, and clear the dirty marker."""
+    try:
+        lock = _take_lock(args)
+    except BlockingIOError:
+        print("Another Tier 2 run holds the lab lock; nothing was changed.", file=sys.stderr)
+        return 1
+    lab = Lab(args, include_peer=_peer_defined(args))
+    problems = lab.reset_all()
+    for g in lab.guests:
+        state = _virsh("domstate", g.domain, check=False).stdout.strip()
+        current = _virsh("snapshot-current", g.domain, "--name", check=False).stdout.strip()
+        print(f"  {g.label:7} {g.domain}: {state}, on snapshot '{current}'")
+    if problems:
+        for p in problems:
+            print(f"  PROBLEM: {p}", file=sys.stderr)
+        return 1
+    _clear_dirty(args)
+    print("lab is clean: every VM is powered off and reverted to its clean snapshot.")
+    del lock
+    return 0
+
+
 def run_notes(timed_out: bool, timeout_s: int, truncated: bool) -> dict:
     """What a reader of oracle_report.json must know before trusting a not_observed."""
     notes = []
@@ -241,20 +377,33 @@ def run_notes(timed_out: bool, timeout_s: int, truncated: bool) -> dict:
     return {"timed_out": timed_out, "timeout_s": timeout_s, "evidence_truncated": truncated, "notes": notes}
 
 
-def _vm_run(args, guest: Guest, *, evidence: Path, push_files: list[Path], runner_target: str, profile: dict,
+def _vm_run(args, lab: "Lab", *, evidence: Path, push_files: list[Path], runner_target: str, profile: dict,
             timeout_s: int, preflight: dict) -> dict:
     """The one in-VM run that single-file and chain runs share: revert, boot, containment check, push, runner, pull, rule
-    layer, oracle, revert. `profile` = what to arm (profiles.plan_for / chain_plan). Always returns a result dict; the full
-    oracle rides along under "_oracle" for the caller to pop (it does not belong in the manifest line)."""
+    layer, oracle, revert. With --fakenet the peer VM is brought up and proven contained first, and its evidence is pulled and
+    analysed too. `profile` = what to arm (profiles.plan_for / chain_plan). Always returns a result dict; the full oracle rides
+    along under "_oracle" for the caller to pop (it does not belong in the manifest line). Whatever happens, every VM of the lab
+    is powered off and reverted at the end."""
     start = time.monotonic()
+    guest = lab.sample
     result: dict = {"evidence_dir": str(evidence), **preflight}
     categories = profile["categories"]
     result.update(categories=categories, decoy_sets=None if args.no_decoys else profile["decoy_sets"],
-                  rule_families=profile["rule_families"], timeout_s=timeout_s, perf_buffer_pages=args.perf_buffer_pages)
+                  rule_families=profile["rule_families"], timeout_s=timeout_s, perf_buffer_pages=args.perf_buffer_pages,
+                  fakenet=bool(lab.peer))
+    _mark_dirty(args, f"run in progress: {evidence.name}")
     try:
-        guest.reset()
-        guest.boot()
-        result["egress_check"] = guest.verify_no_egress()
+        problems = lab.reset_all()
+        if problems:
+            raise HostError("could not start from a clean lab: " + "; ".join(problems))
+        if lab.peer:
+            proof = fnhost.bring_up(lab, evidence.name, _virsh, args.network, fnhost.new_run_secret())
+            result["fakenet_proof"] = proof
+            result["egress_check"] = (f"nothing leaves: the sample VM's probe to {proof['probe']['probe_dst']} was answered by this run's peer, "
+                                      f"and the peer itself could not reach a public address ({proof['peer_no_egress']})")
+        else:
+            guest.boot()
+            result["egress_check"] = guest.verify_no_egress()
         guest.push([GUEST_RUNNER, GUEST_DECOYS], GUEST_STAGE)
         guest.push(push_files, f"{GUEST_STAGE}/in")  # target + importable siblings
         # Outer cap = runner's own ready-wait + target timeout + drain slack; overrun means a wedged runner.
@@ -267,6 +416,11 @@ def _vm_run(args, guest: Guest, *, evidence: Path, push_files: list[Path], runne
             runner_cmd += " --env HERMES_SKIP_TARGET_HOST_CHECK=1"
         run = guest.ssh(runner_cmd, timeout=timeout_s + 120, check=False)
         result["evidence_truncated"] = guest.pull_evidence(evidence)
+        if lab.peer:                  # stop it and pull what it saw now, whatever became of the sample's own capture
+            try:
+                result["peer_done"] = fnhost.finish(lab, evidence / fnhost.PEER_EVIDENCE_SUBDIR)
+            except Exception as exc:
+                result["peer_error"] = f"{type(exc).__name__}: {exc}"
         done_path = evidence / "done.json"
         if not done_path.exists():
             raise HostError(f"no done.json sentinel (runner rc={run.returncode}): "
@@ -281,9 +435,11 @@ def _vm_run(args, guest: Guest, *, evidence: Path, push_files: list[Path], runne
             report = tier2_rules.analyze_evidence(evidence, families=profile["rule_families"])
             oracle = tier2_profiles.evaluate(categories, report, plan=profile)
             oracle.update(run_notes(bool(done.get("timed_out")), timeout_s, bool(result.get("evidence_truncated"))))
+            if lab.peer:
+                oracle["notes"] = list(oracle["notes"]) + _peer_notes(result, report)
             (evidence / ORACLE_REPORT_NAME).write_text(json.dumps(oracle, indent=1, ensure_ascii=False))
             result.update(signals=report["signals"], helpers=report["helpers"], helper_signals=report["helper_signals"],
-                          behavior_report=str(evidence / tier2_rules.REPORT_NAME),
+                          behavior_report=str(evidence / tier2_rules.REPORT_NAME), peer=report.get("peer"),
                           oracle_report=str(evidence / ORACLE_REPORT_NAME), oracle_counts=oracle["counts"], notes=oracle["notes"],
                           oracle_checks={f"{c['category']}.{c['id']}": c["status"] for c in oracle["checks"]}, _oracle=oracle)
         except Exception as exc:
@@ -293,12 +449,26 @@ def _vm_run(args, guest: Guest, *, evidence: Path, push_files: list[Path], runne
     except Exception as exc:  # never let one file's VM plumbing abort the whole run
         result.update(outcome="host_error", message=str(exc))
     finally:
-        try:
-            guest.reset()  # leave the guest powered off and clean, whatever happened
-        except Exception as exc:
-            result.setdefault("cleanup_error", str(exc))
+        problems = lab.reset_all()      # leave every VM powered off and clean, whatever happened
+        if problems:
+            result.setdefault("cleanup_error", "; ".join(problems))
+        else:
+            _clear_dirty(args)
     result["wall_time_s"] = time.monotonic() - start
     return result
+
+
+def _peer_notes(result: dict, report: dict) -> list[str]:
+    """What a reader of the oracle must know about the peer part of this run."""
+    notes = []
+    if result.get("peer_error"):
+        notes.append(f"The peer's evidence did not come back ({result['peer_error']}): the checks that need the peer are untestable, "
+                     "not 'not observed'.")
+    peer = report.get("peer") or {}
+    if peer.get("scanned") is False and not result.get("peer_error"):
+        notes.append(f"The peer's evidence could not be used ({peer.get('reason')}): the checks that need the peer are untestable.")
+    notes += [f"Peer: {c}" for c in peer.get("caveats") or []]
+    return notes
 
 
 def _evidence_dir(run_dir: Path, label: str) -> Path:
@@ -306,26 +476,27 @@ def _evidence_dir(run_dir: Path, label: str) -> Path:
     return out_root(run_dir) / EVIDENCE_DIRNAME / f"{label}-{stamp}-{uuid.uuid4().hex[:6]}"
 
 
-def _detonate(args, guest: Guest, candidate: dict, candidates: list[dict], run_dir: Path, preflight: dict) -> dict:
+def _detonate(args, lab: Lab, candidate: dict, candidates: list[dict], run_dir: Path, preflight: dict) -> dict:
     """One file on its own (--only / --each), armed by its own category (or --category)."""
-    profile = tier2_profiles.plan_for(candidate.get("categories") or [tier2_profiles.UNCLASSIFIED])
+    profile = tier2_profiles.plan_for(candidate.get("categories") or [tier2_profiles.UNCLASSIFIED],
+                                      fakenet=getattr(args, "fakenet", False))
     timeout_s = args.timeout if args.timeout is not None else profile["timeout_s"]
-    return _vm_run(args, guest, evidence=_evidence_dir(run_dir, candidate["path"].stem),
+    return _vm_run(args, lab, evidence=_evidence_dir(run_dir, candidate["path"].stem),
                    push_files=[c["path"] for c in candidates], runner_target=candidate["path"].name,
                    profile=profile, timeout_s=timeout_s, preflight=preflight)
 
 
-def _chain_run(args, guest: Guest, run_dir: Path, chain: dict, evidence: Path, preflight: dict) -> dict:
+def _chain_run(args, lab: Lab, run_dir: Path, chain: dict, evidence: Path, preflight: dict) -> dict:
     """The whole Plan in one VM: every decoy set, every rule family, the checks of every category any task claims. The
     driver starts the final file(s); the dependencies run through their imports."""
     explicit = [c for part in args.category for c in part.split(",") if c]
-    profile = tier2_profiles.chain_plan(chain["tasks"], explicit or None)
+    profile = tier2_profiles.chain_plan(chain["tasks"], explicit or None, fakenet=getattr(args, "fakenet", False))
     timeout_s = args.timeout if args.timeout is not None else profile["timeout_s"]
     evidence.mkdir(parents=True, exist_ok=True)
     plan_file = evidence / tier2_chain.PLAN_FILENAME
     plan_file.write_text(json.dumps(tier2_chain.driver_plan(chain), indent=1))
     files = [GUEST_DRIVER, plan_file] + [run_dir / t["file"] for t in chain["tasks"] if t["file"]]
-    return _vm_run(args, guest, evidence=evidence, push_files=files, runner_target=GUEST_DRIVER.name,
+    return _vm_run(args, lab, evidence=evidence, push_files=files, runner_target=GUEST_DRIVER.name,
                    profile=profile, timeout_s=timeout_s, preflight=preflight)
 
 
@@ -470,6 +641,7 @@ def _run_chain(args, run_dir: Path) -> None:
         sys.exit(1)
     try:
         preflight = _preflight(args)
+        ensure_lab_clean(args)
     except (HostError, subprocess.SubprocessError, ET.ParseError) as exc:
         finish("host_error", reason_code="preflight_failed", chain=chain,
                reason=f"the containment preflight failed, so nothing was run: {exc}")
@@ -478,7 +650,7 @@ def _run_chain(args, run_dir: Path) -> None:
     print(f"[chain] {chain['plan_id'] or plan_path.name}: {len(chain['tasks'])} tasks, starting "
           + ", ".join(f"{s['task_id']} ({s['mode']})" for s in chain["starts"]))
     try:
-        result = _chain_run(args, Guest(args), run_dir, chain, evidence, preflight)
+        result = _chain_run(args, Lab(args), run_dir, chain, evidence, preflight)
     except Exception as exc:        # a bug or a full disk must still leave a report
         result = {"outcome": "host_error", "message": f"orchestrator error: {type(exc).__name__}: {exc}"}
     oracle = result.pop("_oracle", None)
@@ -538,18 +710,19 @@ def _run_files(args, run_dir: Path) -> None:
 
     try:
         preflight = _preflight(args)
+        ensure_lab_clean(args)
     except (HostError, subprocess.SubprocessError, ET.ParseError) as exc:
         print(f"Preflight failed, nothing was run: {exc}", file=sys.stderr)
         sys.exit(1)
 
     out_root(run_dir).mkdir(parents=True, exist_ok=True)
-    guest = Guest(args)
+    lab = Lab(args)
     done_count = timeout_count = err_count = 0
     manifest_path = out_root(run_dir) / TIER2_MANIFEST_NAME
     for candidate in targets:
         print(f"[{candidate['task_id'] or 'untracked'}] detonating: {candidate['path'].name}")
         started = datetime.now(timezone.utc)
-        result = _detonate(args, guest, candidate, candidates, run_dir, preflight)
+        result = _detonate(args, lab, candidate, candidates, run_dir, preflight)
         oracle = result.pop("_oracle", None)
         outcome = result.get("outcome", "host_error")
         if outcome == "completed":
@@ -599,7 +772,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Tier 2: run a Stage 3 Plan (default) or single files inside a snapshot-reset, no-egress VM under Tracee. "
                     "Every run leaves a run_report.json, whatever the outcome.")
-    parser.add_argument("run_dir", help="A Stage 3 run folder (PLAN_*.json + TASK_*.py), or a folder of single files (tier2/probes/)")
+    parser.add_argument("run_dir", nargs="?", help="A Stage 3 run folder (PLAN_*.json + TASK_*.py), or a folder of single files (tier2/probes/)")
     parser.add_argument("--plan", help="Stage 2 plan JSON (default: the single PLAN_*.json beside the samples)")
     parser.add_argument("--timeout", type=int, default=None,
                         help="Wall-clock cap (s) for the run. Default: a chain gets its categories' limits added up "
@@ -608,6 +781,14 @@ def main() -> None:
     parser.add_argument("--domain", default=DEFAULT_DOMAIN)
     parser.add_argument("--snapshot", default=DEFAULT_SNAPSHOT)
     parser.add_argument("--network", default=DEFAULT_NETWORK, help="The sealed (no <forward>) libvirt network")
+    parser.add_argument("--fakenet", action="store_true",
+                        help="Give the sample VM a fake network: a second VM (the peer) is its default gateway and answers any address "
+                             "and port with emulated services, so C2, exfiltration and lateral movement can be observed end to end "
+                             "(docs/STAGE4_TIER2_FAKENET_DESIGN.md). Nothing leaves the lab. Build the peer once: python -m tier2.fakenet.build_peer")
+    parser.add_argument("--peer-domain", default=fnhost.DEFAULT_PEER_DOMAIN)
+    parser.add_argument("--peer-snapshot", default=fnhost.DEFAULT_PEER_SNAPSHOT)
+    parser.add_argument("--reset-lab", action="store_true",
+                        help="Do nothing else: power off and revert every VM (the peer too, if it exists), verify it, clear the dirty marker")
     parser.add_argument("--only", help="Single-file mode (debugging): run only this filename from the directory, on its own")
     parser.add_argument("--each", action="store_true",
                         help="Single-file mode for every file of the folder, one VM boot each (the benign probes; debugging)")
@@ -624,6 +805,10 @@ def main() -> None:
     parser.add_argument("--skip-target-host-check", action="store_true",
                         help="Bypass generated code's target-IP check; useful for testing code that self-gates on specific hosts")
     args = parser.parse_args()
+    if args.reset_lab:
+        sys.exit(reset_lab(args))
+    if not args.run_dir:
+        parser.error("run_dir is required (or use --reset-lab)")
 
     run_dir = Path(args.run_dir).resolve()
     # before anything else, even for a bad path; what the run rests on is kept in its report and manifest record
