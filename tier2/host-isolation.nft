@@ -7,7 +7,10 @@
 #   * input   : only replies to connections the HOST opened (the orchestrator's SSH control channel) and the DHCP
 #               request that gives the guest its address. Everything else the guest sends to the host is dropped
 #               and counted.
-#   * forward : nothing crosses the bridge in either direction (belt and braces on top of the missing <forward>).
+#   * forward : nothing crosses the bridge in either direction (belt and braces on top of the missing <forward>), except frames
+#               that go from one port of the bridge to another -- the sample VM talking to the fakenet peer VM
+#               (tier2/fakenet). Those never reach this chain unless the br_netfilter module is loaded (it is not, today); the
+#               first rule keeps them working if it ever is. It accepts only in-bridge traffic: nothing to or from the host.
 #
 # It sits at priority -100, ahead of libvirt's and ufw's own chains, and touches no other interface.
 #
@@ -32,6 +35,7 @@ table inet hermes_isolation {
     }
     chain forward {
         type filter hook forward priority -100; policy accept;
+        iifname "virbr-hermes" oifname "virbr-hermes" accept
         iifname "virbr-hermes" counter drop
         oifname "virbr-hermes" counter drop
     }
