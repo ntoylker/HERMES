@@ -111,7 +111,7 @@ def make_domain_xml(sample_domain: str, peer_domain: str, image: Path) -> str:
             dev.remove(d)                                   # no cloud-init seed: the clone is configured below
         else:
             d.find("source").set("file", str(image))
-    if dev.find("channel") is None:                          # the build configures the clone through the QEMU guest agent
+    if dev.find("channel") is None:                          # the run-time definitions have none; the build needs the agent for its first boot
         ch = ET.SubElement(dev, "channel", {"type": "unix"})
         ET.SubElement(ch, "target", {"type": "virtio", "name": "org.qemu.guest_agent.0"})
     ifaces = dev.findall("interface")
@@ -206,8 +206,9 @@ def build(a) -> int:
     orch._virsh("define", str(xml_path))
     log(f"defined {peer_domain} (one NIC on '{orch.DEFAULT_NETWORK}', MAC {PEER_MAC})")
 
+    # while it is being built the peer is trusted by construction (we just cloned it): its host key is pinned once it is finished
     peer = orch.Guest(peer_args(lab_dir, peer_domain), domain=peer_domain, snapshot=fnhost.DEFAULT_PEER_SNAPSHOT,
-                      static_ip=fnhost.PEER_IP, outdir=fnhost.PEER_OUTDIR, label="peer")
+                      static_ip=fnhost.PEER_IP, outdir=fnhost.PEER_OUTDIR, label="peer", pin_host_keys=False)
     try:
         peer.start()
         qga.wait_for_agent(peer_domain)
@@ -233,6 +234,11 @@ def build(a) -> int:
         orch._virsh("snapshot-create-as", peer_domain, fnhost.DEFAULT_PEER_SNAPSHOT,
                     "--description", "Tier 2 peer: clean, cold-boots to the fakenet peer image (built by tier2.fakenet.build_peer)")
         log(f"snapshot '{fnhost.DEFAULT_PEER_SNAPSHOT}' taken")
+        peer.reset()                                              # strips the build-time agent channel again
+        peer.boot()
+        for ln in orch.pin_keys_for(peer):
+            log(f"pinned the peer's host key: {ln.split()[1]}")
+        peer.reset()
     except BaseException:
         orch._virsh("destroy", peer_domain, check=False)
         raise

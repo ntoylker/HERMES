@@ -15,6 +15,7 @@ What `bring_up` establishes before the sample may start, each step failing the r
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import shlex
 import subprocess
@@ -57,6 +58,36 @@ def domain_facts(virsh, domain: str) -> dict:
     disks = [d.find("source").get("file") for d in dev.findall("disk") if d.get("device") == "disk" and d.find("source") is not None]
     forbidden = sorted({tag for tag in FORBIDDEN_DEVICES if dev.find(tag) is not None})
     return {"domain": domain, "interfaces": ifaces, "disks": disks, "forbidden_devices": forbidden}
+
+
+def channels_of(virsh, domain: str) -> list[str]:
+    """The virtio-serial things in the domain's PERSISTENT definition: its channels by name (the QEMU guest agent's is
+    org.qemu.guest_agent.0) and the virtio-serial controller they hang on."""
+    dev = ET.fromstring(virsh("dumpxml", domain, "--inactive").stdout).find("devices")
+    found = [(c.find("target").get("name") if c.find("target") is not None else "?") or "?" for c in dev.findall("channel")]
+    return found + ["virtio-serial controller" for c in dev.findall("controller") if c.get("type") == "virtio-serial"]
+
+
+def strip_domain_channels(virsh, domain: str) -> int:
+    """Remove every <channel> and the virtio-serial controller from the persistent definition (returns how many elements). The guest-agent
+    channel is a host-facing parser the run does not need: the host never talks to the agent at run time, it reads DHCP leases and uses
+    ssh. libvirt restores the domain XML RECORDED IN A SNAPSHOT on every snapshot-revert, so this is done after each revert, not once."""
+    ET.register_namespace("libosinfo", "http://libosinfo.org/xmlns/libvirt/domain/1.0")
+    root = ET.fromstring(virsh("dumpxml", domain, "--inactive").stdout)
+    dev = root.find("devices")
+    gone = dev.findall("channel") + [c for c in dev.findall("controller") if c.get("type") == "virtio-serial"]
+    if not gone:
+        return 0
+    for c in gone:
+        dev.remove(c)
+    with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False) as f:
+        f.write(ET.tostring(root, encoding="unicode"))
+        path = f.name
+    try:
+        virsh("define", path)
+    finally:
+        os.unlink(path)
+    return len(gone)
 
 
 def check_pair(virsh, sample_domain: str, peer_domain: str, network: str) -> dict:

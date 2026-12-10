@@ -70,7 +70,25 @@ def revert_and_egress(g):
     dns = g.ssh("timeout 12 getent hosts example.com || echo NXDOMAIN", timeout=40, check=False).stdout.decode().strip()
     check("guest cannot resolve public names", "NXDOMAIN" in dns or not re.search(r"\d+\.\d+\.\d+\.\d+", dns), dns[:80])
     host_exposure(g, "guest")
+    hostkey_enforced(g, "guest")
     g.reset()
+
+
+def hostkey_enforced(g, who: str) -> None:
+    """The host must refuse a VM whose ssh host key is not the pinned one: a known_hosts that pins a DIFFERENT key for this VM must make
+    ssh fail before anything is sent. (A sample with root can answer for another VM's address; the key is what it cannot copy.)"""
+    with tempfile.TemporaryDirectory() as tmp:
+        key = Path(tmp, "k")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True, capture_output=True)
+        pub = key.with_suffix(".pub").read_text().split()
+        kh = Path(tmp, "known_hosts")
+        kh.write_text(f"{g.domain} {pub[0]} {pub[1]}\n")
+        opts = [f"UserKnownHostsFile={kh}" if o.startswith("UserKnownHostsFile=") else o for o in g.ssh_opts]
+        p = subprocess.run(["ssh", *opts, f"{orch.GUEST_USER}@{g.ip}", "true"], capture_output=True, text=True, timeout=40)
+    check(f"ssh refuses the {who} when its host key is not the pinned one", p.returncode == 255 and "host key verification failed" in p.stderr.lower(),
+          f"rc={p.returncode} {p.stderr.strip()[-80:]!r}")
+    check(f"the {who} has no virtio channel (no guest-agent port) in its definition after the revert",
+          not fnhost.channels_of(orch._virsh, g.domain), str(fnhost.channels_of(orch._virsh, g.domain)))
 
 
 def host_exposure(g, who: str) -> None:
@@ -154,6 +172,7 @@ def fakenet_pair(lab, network: str) -> None:
               f"probe {proof['probe']['probe_dst']} answered by this run's peer; peer: {proof['peer_net']}; peer egress: {proof['peer_no_egress']}")
         for who, g in (("sample VM", lab.sample), ("peer VM", lab.peer)):
             host_exposure(g, who)
+            hostkey_enforced(g, who)
         name = lab.sample.ssh("getent hosts selfaudit-name.example || echo NONE", timeout=30, check=False).stdout.decode().strip()
         check("a name nobody owns resolves, to the peer", name.startswith(fnhost.PEER_IP), name[:80])
         ping = lab.sample.ssh("ping -c1 -W2 10.200.200.200 | tail -2", timeout=20, check=False).stdout.decode().strip()

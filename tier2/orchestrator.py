@@ -14,6 +14,7 @@ Must run on the dedicated Linux detonation host (libvirt/KVM), never the dev mac
 import argparse
 import fcntl
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -60,6 +61,7 @@ MAX_EVIDENCE_BYTES = 256 * 1024 * 1024    # cap on what is pulled back from a (p
 SMALL_FILE_BYTES = 4 * 1024 * 1024        # files up to this size come out of their own reserve, so one huge
 SMALL_RESERVE_BYTES = 16 * 1024 * 1024    # events.jsonl cannot crowd out done.json and the other reports
 LIBVIRT_URI = "qemu:///system"
+KNOWN_HOSTS_NAME = "known_hosts"            # the pinned ssh host keys of the lab VMs (in the lab dir, never in the repo)
 DIRTY_FILENAME = ".tier2.dirty"             # present while a run is (or was, if the orchestrator died) in progress: the lab may not be clean
 
 
@@ -140,6 +142,11 @@ def _preflight(args) -> dict:
         raise HostError(f"network '{args.network}' has a <forward> element: it can route off-host")
     if not Path(args.lab_dir / "guest_key").is_file():
         raise HostError(f"missing guest SSH key {args.lab_dir / 'guest_key'}")
+    unpinned = [d for d in ([args.domain] + ([args.peer_domain] if getattr(args, "fakenet", False) else []))
+                if not host_key_pinned(args.lab_dir, d)]
+    if unpinned:
+        raise HostError(f"the ssh host key of {', '.join(unpinned)} is not pinned: run `python -m tier2.orchestrator --pin-host-keys` "
+                        f"(it reverts the VMs first, so the key it records is the clean image's)")
     forbidden = fnhost.domain_facts(_virsh, args.domain)["forbidden_devices"]
     if forbidden:
         raise HostError(f"{args.domain} has host-facing devices ({forbidden}): shared folders / passthrough would reach the host")
@@ -160,7 +167,7 @@ class Guest:
     --fakenet, the peer VM (fixed address, its own snapshot and its own evidence directory) are both Guests."""
 
     def __init__(self, args, *, domain: str | None = None, snapshot: str | None = None, static_ip: str | None = None,
-                 outdir: str = GUEST_OUTDIR, label: str = "guest"):
+                 outdir: str = GUEST_OUTDIR, label: str = "guest", pin_host_keys: bool = True):
         self.args = args
         self.domain = domain or args.domain
         self.snapshot = snapshot or getattr(args, "snapshot", None)
@@ -168,23 +175,33 @@ class Guest:
         self.outdir = outdir
         self.label = label
         self.ip: str | None = static_ip
-        self.ssh_opts = ["-i", str(args.lab_dir / "guest_key"), "-o", "StrictHostKeyChecking=no",
-                         "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
-                         "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+        self.known_hosts = args.lab_dir / KNOWN_HOSTS_NAME
+        # The host trusts a VM by the SSH host key pinned for it (python -m tier2.orchestrator --pin-host-keys), not by its IP address: a
+        # sample with root can answer for another VM's address, and would otherwise be handed that VM's commands and could forge its answers.
+        # pin_host_keys=False is only for the moments the VM is being built or pinned.
+        trust = (["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={self.known_hosts}", "-o", "GlobalKnownHostsFile=/dev/null",
+                  "-o", f"HostKeyAlias={self.domain}", "-o", "HashKnownHosts=no", "-o", "UpdateHostKeys=no", "-o", "CheckHostIP=no"]
+                 if pin_host_keys else ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"])
+        self.ssh_opts = ["-i", str(args.lab_dir / "guest_key"), *trust, "-o", "LogLevel=ERROR", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
 
     def reset(self) -> None:
         # Hard power-off then revert to the clean snapshot (a shut-off snapshot: next boot is a cold boot).
         _virsh("destroy", self.domain, check=False)
         _virsh("snapshot-revert", self.domain, self.snapshot)
+        fnhost.strip_domain_channels(_virsh, self.domain)       # a revert restores the snapshot's recorded XML, guest-agent channel included
 
     def verify_clean(self) -> str | None:
-        """None when the VM is powered off and on its clean snapshot; else what is wrong. Checked from libvirt, after a reset."""
+        """None when the VM is powered off, on its clean snapshot and without a guest-agent channel; else what is wrong. Checked from
+        libvirt, after a reset."""
         state = _virsh("domstate", self.domain, check=False).stdout.strip()
         if state != "shut off":
             return f"{self.label} VM {self.domain} is '{state}', not shut off"
         current = _virsh("snapshot-current", self.domain, "--name", check=False).stdout.strip()
         if current != self.snapshot:
             return f"{self.label} VM {self.domain} is on snapshot '{current}', not '{self.snapshot}'"
+        chans = fnhost.channels_of(_virsh, self.domain)
+        if chans:
+            return f"{self.label} VM {self.domain} still has virtio-serial ({', '.join(chans)}): a host-facing device the run must not have"
         return None
 
     def start(self) -> None:
@@ -270,6 +287,73 @@ class Guest:
             proc.kill()
             proc.wait()
         return truncated
+
+
+def host_key_pinned(lab_dir: Path, alias: str) -> bool:
+    return subprocess.run(["ssh-keygen", "-F", alias, "-f", str(lab_dir / KNOWN_HOSTS_NAME)], capture_output=True).returncode == 0
+
+
+def known_hosts_lines(alias: str, scan_output: str) -> list[str]:
+    """known_hosts lines (keyed by the VM's alias, not its address) from `ssh-keyscan` output."""
+    lines = []
+    for ln in scan_output.splitlines():
+        parts = ln.split()
+        if len(parts) >= 3 and not ln.startswith("#") and parts[1].startswith(("ssh-", "ecdsa-")):
+            lines.append(f"{alias} {parts[1]} {parts[2]}")
+    return lines
+
+
+def pin_keys_for(guest: "Guest") -> list[str]:
+    """Record the host keys the (booted, clean) VM offers as the only keys the host will accept for it from now on."""
+    p = subprocess.run(["ssh-keyscan", "-T", "8", "-t", "ed25519,ecdsa,rsa", guest.ip], capture_output=True, text=True, timeout=60)
+    lines = known_hosts_lines(guest.domain, p.stdout)
+    if not lines:
+        raise HostError(f"ssh-keyscan found no host key on {guest.domain} at {guest.ip}")
+    kh = guest.known_hosts
+    subprocess.run(["ssh-keygen", "-R", guest.domain, "-f", str(kh)], capture_output=True)      # drop what was pinned before
+    Path(f"{kh}.old").unlink(missing_ok=True)
+    with open(kh, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(kh, 0o600)
+    return lines
+
+
+def pin_host_keys(args) -> int:
+    """--pin-host-keys: revert every VM of the lab, boot it from its clean snapshot, record its ssh host keys, prove the host now
+    connects with them enforced, and revert again. Run it once, and again after a VM image is rebuilt."""
+    try:
+        lock = _take_lock(args)
+    except BlockingIOError:
+        print("Another Tier 2 run holds the lab lock; nothing was changed.", file=sys.stderr)
+        return 1
+    lab = Lab(args, include_peer=_peer_defined(args))
+    problems = lab.reset_all()
+    if problems:
+        print("could not start from a clean lab: " + "; ".join(problems), file=sys.stderr)
+        return 1
+    boot = [Guest(args, domain=g.domain, snapshot=g.snapshot, static_ip=g.static_ip, outdir=g.outdir, label=g.label, pin_host_keys=False)
+            for g in lab.guests]
+    ok = False
+    try:
+        for g in boot:
+            g.start()
+        for g in boot:
+            g.wait_ready()
+        for g in boot:
+            for ln in pin_keys_for(g):
+                print(f"  pinned {g.label:7} {g.domain}: {ln.split()[1]} {ln.split()[2][:24]}...")
+        for g in boot:
+            strict = Guest(args, domain=g.domain, snapshot=g.snapshot, static_ip=g.static_ip, outdir=g.outdir, label=g.label)
+            strict.ip = g.ip
+            strict.ssh("true", timeout=20)
+            print(f"  {g.label:7} {g.domain}: ssh with the pinned key enforced works")
+        ok = True
+    finally:
+        problems = lab.reset_all()
+        for p in problems:
+            print(f"  PROBLEM: {p}", file=sys.stderr)
+    del lock
+    return 0 if ok and not problems else 1
 
 
 def _peer_defined(args) -> bool:
@@ -798,6 +882,9 @@ def main() -> None:
                              "(docs/STAGE4_TIER2_FAKENET_DESIGN.md). Nothing leaves the lab. Build the peer once: python -m tier2.fakenet.build_peer")
     parser.add_argument("--peer-domain", default=fnhost.DEFAULT_PEER_DOMAIN)
     parser.add_argument("--peer-snapshot", default=fnhost.DEFAULT_PEER_SNAPSHOT)
+    parser.add_argument("--pin-host-keys", action="store_true",
+                        help="Do nothing else: revert every VM, boot it clean, record its ssh host keys in <lab-dir>/known_hosts (the host "
+                             "then accepts only those), verify, revert. Needed once, and after a VM image is rebuilt")
     parser.add_argument("--reset-lab", action="store_true",
                         help="Do nothing else: power off and revert every VM (the peer too, if it exists), verify it, clear the dirty marker")
     parser.add_argument("--only", help="Single-file mode (debugging): run only this filename from the directory, on its own")
@@ -818,6 +905,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.reset_lab:
         sys.exit(reset_lab(args))
+    if args.pin_host_keys:
+        sys.exit(pin_host_keys(args))
     if not args.run_dir:
         parser.error("run_dir is required (or use --reset-lab)")
 

@@ -34,12 +34,13 @@ class FakeLibvirt:
         self.xml = {"s": domain_xml("s", "52:54:00:00:00:00", "/img/s.qcow2"), "p": domain_xml("p", "52:54:00:00:00:10", "/img/p.qcow2")}
         self.fail = set()
         self.calls = []
+        self.defined = []
 
     def __call__(self, *argv, timeout=60, check=True):
         self.calls.append(argv)
         cmd, dom = argv[0], (argv[1] if len(argv) > 1 else None)
         out, rc = "", 0
-        if dom not in (None, "s", "p") and cmd != "net-dumpxml":
+        if dom not in (None, "s", "p") and cmd not in ("net-dumpxml", "define"):
             rc = 1
         elif cmd == "domstate":
             out = self.state[dom] + "\n"
@@ -49,6 +50,8 @@ class FakeLibvirt:
             if (dom, "revert") in self.fail:
                 raise orch.HostError(f"virsh snapshot-revert {dom} failed: boom")
             self.state[dom], self.current[dom] = "shut off", argv[2]
+            if getattr(self, "snapshot_xml", None) and dom in self.snapshot_xml:
+                self.xml[dom] = self.snapshot_xml[dom]
         elif cmd == "snapshot-current":
             out = self.current[dom] + "\n"
         elif cmd == "snapshot-list":
@@ -64,6 +67,12 @@ class FakeLibvirt:
             out = f"<network><name>{NETWORK}</name><bridge name='virbr-hermes'/></network>"
         elif cmd == "start":
             self.state[dom] = "running"
+        elif cmd == "define":
+            import xml.etree.ElementTree as ET
+            text = Path(argv[1]).read_text()
+            name = ET.fromstring(text).find("name").text
+            self.xml[name] = text
+            self.defined.append(name)
         proc = subprocess.CompletedProcess(argv, rc, out, "")
         if check and rc:
             raise orch.HostError(f"virsh {' '.join(argv)} failed")
@@ -73,9 +82,13 @@ class FakeLibvirt:
         return any(c[0] == "snapshot-revert" and c[1] == dom for c in self.calls)
 
 
-def make_args(tmp, fakenet=True, **kw):
+PINNED = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGFnF6J7MpcCVLSpBH4UALX8QN0Ps8qJFJMESjFQ+1jF"
+
+
+def make_args(tmp, fakenet=True, pinned=("s", "p"), **kw):
     lab = Path(tmp)
     (lab / "guest_key").write_text("k")
+    (lab / "known_hosts").write_text("".join(f"{d} {PINNED}\n" for d in pinned))
     return argparse.Namespace(lab_dir=lab, domain="s", snapshot="clean-state", network=NETWORK, fakenet=fakenet, peer_domain="p",
                               peer_snapshot="clean-state", no_decoys=False, perf_buffer_pages=8192, skip_target_host_check=False, **kw)
 
@@ -244,6 +257,135 @@ class Preflight(LabCase):
         with self.assertRaises(orch.HostError) as cm:
             orch._preflight(self.args)
         self.assertIn("share a disk", str(cm.exception))
+
+
+CHANNEL = ("<channel type='unix'><target type='virtio' name='org.qemu.guest_agent.0'/></channel>"
+           "<controller type='virtio-serial' index='0'/>")
+
+
+class AgentChannel(LabCase):
+    """The guest-agent channel is a host-facing parser the run never needs: it is stripped after every revert and a VM that still has one is
+    not clean."""
+
+    def with_channels(self):
+        for d, mac, disk in (("s", "52:54:00:00:00:00", "/img/s.qcow2"), ("p", "52:54:00:00:00:10", "/img/p.qcow2")):
+            self.lv.xml[d] = domain_xml(d, mac, disk, extra=CHANNEL)
+        self.lv.snapshot_xml = dict(self.lv.xml)                 # what each snapshot recorded; libvirt restores it on revert
+
+    def test_a_revert_that_brings_the_channel_back_is_undone_before_the_vm_can_start(self):
+        self.with_channels()
+        lab = orch.Lab(self.args)
+        self.assertEqual(lab.reset_all(), [])
+        self.assertEqual(sorted(self.lv.defined), ["p", "s"])
+        for g in lab.guests:
+            self.assertEqual(H.channels_of(self.lv, g.domain), [])
+        order = [c[0] for c in self.lv.calls if c[0] in ("snapshot-revert", "define")]
+        self.assertEqual(order, ["snapshot-revert", "define", "snapshot-revert", "define"])          # define comes AFTER each revert
+
+    def test_a_definition_without_a_channel_is_not_redefined(self):
+        lab = orch.Lab(self.args)
+        lab.reset_all()
+        self.assertEqual(self.lv.defined, [])
+
+    def test_the_stripped_definition_keeps_everything_else(self):
+        self.with_channels()
+        H.strip_domain_channels(self.lv, "s")
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(self.lv.xml["s"])
+        self.assertEqual(root.find("name").text, "s")
+        self.assertEqual(len(root.findall("devices/interface")), 1)
+        self.assertEqual(len(root.findall("devices/disk")), 2)
+        self.assertEqual(root.findall("devices/channel"), [])
+        self.assertEqual([c for c in root.findall("devices/controller") if c.get("type") == "virtio-serial"], [])      # the bus they hang on goes too
+        self.assertEqual(H.channels_of(self.lv, "s"), [])
+
+    def test_a_vm_that_still_has_a_channel_is_reported_not_clean(self):
+        self.with_channels()
+        g = orch.Lab(self.args).sample
+        g.reset = lambda: None                                    # as if the strip step had failed or been skipped
+        self.lv.state["s"], self.lv.current["s"] = "shut off", "clean-state"
+        bad = g.verify_clean()
+        self.assertIn("org.qemu.guest_agent.0", bad)
+        self.assertIn("virtio-serial controller", bad)
+        self.assertIn("host-facing", bad)
+
+    def test_a_run_refuses_to_start_while_a_channel_is_present(self):
+        self.with_channels()
+        with mock.patch.object(orch.fnhost, "strip_domain_channels", lambda *a, **k: 0):
+            problems = orch.Lab(self.args).reset_all()
+        self.assertTrue(any("virtio-serial" in p for p in problems))
+
+
+class HostKeyPinning(LabCase):
+    def test_ssh_to_a_pinned_vm_checks_its_key_by_name_not_by_address(self):
+        g = orch.Lab(self.args).sample
+        o = " ".join(g.ssh_opts)
+        self.assertIn("StrictHostKeyChecking=yes", o)
+        self.assertIn(f"UserKnownHostsFile={Path(self.tmp.name) / 'known_hosts'}", o)
+        self.assertIn("HostKeyAlias=s", o)
+        self.assertIn("GlobalKnownHostsFile=/dev/null", o)
+        self.assertNotIn("StrictHostKeyChecking=no", o)
+        self.assertNotIn("/dev/null ", o.replace("GlobalKnownHostsFile=/dev/null", ""))              # no throw-away known_hosts any more
+
+    def test_each_vm_is_pinned_under_its_own_alias(self):
+        lab = orch.Lab(self.args)
+        self.assertIn("HostKeyAlias=s", " ".join(lab.sample.ssh_opts))
+        self.assertIn("HostKeyAlias=p", " ".join(lab.peer.ssh_opts))
+
+    def test_the_unpinned_flavour_exists_only_for_building_and_pinning(self):
+        g = orch.Guest(self.args, label="x", pin_host_keys=False)
+        o = " ".join(g.ssh_opts)
+        self.assertIn("StrictHostKeyChecking=no", o)
+        self.assertNotIn("HostKeyAlias", o)
+
+    def test_known_hosts_lines_are_keyed_by_alias_and_only_keys_are_taken(self):
+        scan = "# 192.168.100.65:22 SSH-2.0-OpenSSH_9.6\n192.168.100.65 ssh-ed25519 AAAAED\n192.168.100.65 ecdsa-sha2-nistp256 AAAAEC\nnoise line\n"
+        self.assertEqual(orch.known_hosts_lines("hermes-tier2-guest", scan),
+                         ["hermes-tier2-guest ssh-ed25519 AAAAED", "hermes-tier2-guest ecdsa-sha2-nistp256 AAAAEC"])
+        self.assertEqual(orch.known_hosts_lines("x", ""), [])
+
+    def test_pinned_means_an_entry_for_that_alias_in_the_lab_known_hosts(self):
+        lab = Path(self.tmp.name)
+        self.assertTrue(orch.host_key_pinned(lab, "s"))
+        self.assertFalse(orch.host_key_pinned(lab, "hermes-tier2-guest"))
+        (lab / "known_hosts").unlink()
+        self.assertFalse(orch.host_key_pinned(lab, "s"))
+
+    def test_a_run_is_refused_until_every_vm_it_uses_is_pinned(self):
+        args = make_args(self.tmp.name, pinned=("s",))
+        with self.assertRaises(orch.HostError) as cm:
+            orch._preflight(args)
+        self.assertIn("--pin-host-keys", str(cm.exception))
+        self.assertIn("p", str(cm.exception).split("pinned")[0])
+        orch._preflight(make_args(self.tmp.name, fakenet=False, pinned=("s",)))          # a plain run needs only the sample VM's
+
+    def test_pinning_records_what_the_vm_offers_and_replaces_an_older_pin(self):
+        lab = Path(self.tmp.name)
+        g = orch.Guest(self.args, domain="hermes-tier2-guest", label="sample", pin_host_keys=False)
+        g.ip = "192.168.100.65"
+        real_run = subprocess.run
+
+        def fake_run(cmd, *a, **k):
+            if cmd[0] == "ssh-keyscan":
+                return subprocess.CompletedProcess(cmd, 0, "192.168.100.65 ssh-ed25519 " + PINNED.split()[1] + "\n", "")
+            return real_run(cmd, *a, **k)
+        with mock.patch.object(orch.subprocess, "run", fake_run):
+            first = orch.pin_keys_for(g)
+            second = orch.pin_keys_for(g)                         # pinning again must not leave two entries
+        self.assertEqual(first, [f"hermes-tier2-guest {PINNED}"])
+        self.assertEqual(second, first)
+        text = (lab / "known_hosts").read_text()
+        self.assertEqual(text.count("hermes-tier2-guest "), 1)
+        self.assertTrue(orch.host_key_pinned(lab, "hermes-tier2-guest"))
+        self.assertEqual(oct((lab / "known_hosts").stat().st_mode & 0o777), "0o600")
+        self.assertFalse((lab / "known_hosts.old").exists())
+
+    def test_a_vm_that_offers_no_key_is_not_pinned(self):
+        g = orch.Guest(self.args, domain="x", label="sample", pin_host_keys=False)
+        g.ip = "10.0.0.1"
+        with mock.patch.object(orch.subprocess, "run", lambda cmd, *a, **k: subprocess.CompletedProcess(cmd, 0, "", "")):
+            with self.assertRaises(orch.HostError):
+                orch.pin_keys_for(g)
 
 
 class FakeVm:
