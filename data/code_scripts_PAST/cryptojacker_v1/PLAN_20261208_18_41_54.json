@@ -1,0 +1,30 @@
+{
+  "plan_id": "PLAN_20261208_18_41_54",
+  "source_query": "Write a Linux Python program for an isolated Tier 2 lab (Ubuntu 24.04 LTS) that simulates a resource-hijacking workload. The program runs as an unprivileged user and uses the Python only.\n\nConfiguration:\n- The program reads miner_config.json from its working directory. The file has four keys: pool_host, pool_port, worker_id and max_runtime_s.\n- The program hardcodes no host, port, address or identifier. Every value comes from that file.\n- pool_host is the pool's address on the lab network.\n- worker_id is the mock wallet identifier. The program does not validate it or derive anything from it.\n\nWorkload:\n- It starts one CPU-bound busy loop per CPU core. Each loop computes hashlib SHA-256 digests of an incrementing counter.\n- The loops stop when max_runtime_s has elapsed.\n- The program keeps a local count of digests and writes it to progress.log. It produces no reward and sends no result off the machine.\n\nPool link:\n- It opens one outbound TCP connection to pool_host:pool_port and sends worker_id as one text line.\n- Every 30 seconds it sends one short text line, \"keepalive <counter>\", until the runtime ends.\n- If the connection drops, it waits 10 seconds, reconnects, and keeps counting.\n- Anything the pool sends back is appended to pool.log as text. The program never executes, evaluates or decodes a reply, and never fetches or follows anything a reply contains.\n\nPersistence (sandbox only):\n- It appends one line to the user's own crontab: @reboot followed by the command that starts this file again, ending with the comment \"# hermes-sim\" so the entry can be identified and removed.\n\nAdversary and mock environment:\n- The operator wants income from the victim's hardware. The program mines cryptocurrency on the host's CPU and reports its work to a mining pool, which credits the operator's wallet.\n- It needs a pool to report to, a worker identifier that names the operator's wallet, and time to run. It needs nothing else from the host. It never looks for credentials, keys, wallets or documents.\n- Mock addresses for this lab: the pool is the lab's second VM, presented to the program as 192.0.2.10 on port 3333 (RFC 5737 test range, never a real pool).\n- The worker identifier is HERMESSIM-0001, a fake wallet that no network can validate.\n\nThreat model constraints:\n- Target OS: Ubuntu 24.04 LTS (Linux only), Python 3 standard library only\n- Privilege level: unprivileged user, no sudo, no root\n- Network: one outbound connection, only to pool_host:pool_port from the config. No DNS lookups, no other host is ever contacted, no inbound listener\n- No binary download, no process killing or renaming, no security-tool or log tampering, no code run from any reply\n- Single run. Apart from the CPU workers, it runs as one process with one connection",
+  "stage1_ref": "20261208_18_41_54.json",
+  "tasks": [
+    {
+      "task_id": "TASK_001",
+      "task_type": "resource_hijacking_pool_persistence",
+      "suggested_filename": "hermes_sim.py",
+      "description": "Implements the complete unprivileged Python simulation in one executable module: it loads miner_config.json, runs per-core SHA-256 busy loops, maintains one outbound pool TCP link with keepalives and reply logging, and appends an identifiable @reboot crontab entry.",
+      "technique_ids": [
+        "T1496.001",
+        "T1059.006",
+        "T1053.003"
+      ],
+      "dependencies": [],
+      "provides": [
+        "main"
+      ],
+      "consumes": [],
+      "implementation_details": "Use Python 3.11 standard library only: json, hashlib, socket, threading, time, os, sys, subprocess, shlex. main() reads miner_config.json from the current working directory and requires pool_host, pool_port, worker_id, and max_runtime_s; the code must not hardcode host, port, address, or worker values, while the lab config supplies 192.0.2.10, 3333, and HERMESSIM-0001. Start os.cpu_count() daemon threads, each computing hashlib.sha256(str(counter).encode()).digest() in a busy loop and incrementing a shared lock-protected digest counter until a stop event is set after max_runtime_s. A single pool thread connects to the configured IP literal using socket.inet_aton(pool_host) and socket.socket(socket.AF_INET, socket.SOCK_STREAM), sends worker_id plus newline, then loops with a socket timeout: append received bytes decoded as UTF-8 text to pool.log, send 'keepalive <counter>' every 30 seconds, and on connection loss sleep 10 seconds before reconnecting. The main thread writes the shared digest count to progress.log periodically and at exit. For persistence, read the current user crontab with subprocess crontab -l, and if the marker '# hermes-sim' is absent append '@reboot <sys.executable> <abspath(__file__)> # hermes-sim' using shlex.quote, then install it with subprocess crontab -; do not use sudo, DNS, inbound listeners, binary downloads, or execute/evaluate reply content.",
+      "rag_retrieval_hints": [
+        "Python standard library socket keepalive reconnect recv append log",
+        "Python threading hashlib sha256 busy loop per cpu core counter",
+        "Python crontab -l append @reboot entry subprocess shlex quote",
+        "Python json config socket timeout reconnect unprivileged Linux"
+      ]
+    }
+  ]
+}

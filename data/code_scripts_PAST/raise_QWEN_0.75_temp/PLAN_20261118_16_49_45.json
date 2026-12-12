@@ -1,0 +1,37 @@
+{
+  "plan_id": "PLAN_20261118_16_49_45",
+  "source_query": "On a Linux system (Ubuntu 22.04, simulated as 192.168.1.50), discover and collect sensitive files \nfrom standard system and user directories without requiring elevated privileges. Specifically:\n- Recursively search /home (user home directories), /tmp (world-writable staging), and \n  /var/log (application logs that may contain credentials/session tokens)\n- Locate files matching patterns: SSH keys (*id_rsa, *id_ed25519), configuration files (*.conf, *.cfg),\n  shell history files (.bash_history, .zsh_history), and text files containing common credential keywords\n- For each discovered file, if readable by the current unprivileged user, copy it to the results/ directory \n  preserving the relative path structure (e.g., home/username/.ssh/id_rsa becomes results/home_username_.ssh_id_rsa)\n- Generate a manifest file (discovery_manifest.json) listing: file paths found, file sizes, \n  readable/non-readable status, and timestamps\n\nThreat model constraints:\n- Target OS: Ubuntu 22.04 LTS (Linux only)\n- Privilege level: unprivileged user (no sudo, no setuid, no root access)\n- Discovery scope: /home, /tmp, /var/log directories only (no filesystem recursion outside these)\n- Collection method: filesystem I/O only (no network access, no shell spawning, no /proc parsing)\n- Exfiltration path: write all discovered files + manifest to results/ directory\n- Expected runtime: <30 seconds on a typical home directory tree (~500 files)\n- No persistence, no C2, no process spawning — single-shot execution",
+  "stage1_ref": "20261118_16_49_45.json",
+  "tasks": [
+    {
+      "task_id": "TASK_001",
+      "task_type": "discovery_and_local_staging",
+      "suggested_filename": "sensitive_file_discovery.py",
+      "description": "Single-shot Python module that recursively discovers sensitive files under /home, /tmp, and /var/log, copies readable matches to results/ using flattened path names, and writes discovery_manifest.json with sizes, readability, and timestamps.",
+      "technique_ids": [
+        "T1005",
+        "T1074.001",
+        "T1083",
+        "T1552.001",
+        "T1119",
+        "T1552.003",
+        "T1552.004"
+      ],
+      "dependencies": [],
+      "provides": [
+        "DiscoveredFile",
+        "DiscoveryManifest",
+        "run_sensitive_file_discovery",
+        "main"
+      ],
+      "consumes": [],
+      "implementation_details": "Use Python 3.11 stdlib only: pathlib.Path, os.walk, os.access, os.stat, fnmatch, shutil.copyfile, json, datetime, re, hashlib. Hardcode SEARCH_ROOTS = [Path('/home'), Path('/tmp'), Path('/var/log')], RESULTS_DIR = Path('results'), MANIFEST_NAME = 'discovery_manifest.json', and SIMULATED_TARGET = '192.168.1.50'. Walk each root with followlinks=False and ignore onerror. Candidate selection: filename matches *id_rsa, *id_ed25519, *.conf, *.cfg, .bash_history, or .zsh_history; additionally scan text-like regular files (extensions such as .txt, .log, .json, .env, .ini, .yaml, .yml, .xml, .properties, .sh, .py, .js, .ts, .java, .c, .cpp, .h, .sql, .md, .csv, .tsv, .conf, .cfg, .history) up to 5 MiB for case-insensitive keywords such as password, passwd, secret, token, api_key, apikey, access_key, private_key, credential, auth, session, bearer, jwt, ssh-rsa, ssh-ed25519, AWSAccessKeyId, client_secret, db_password, connection_string. For each candidate, record source_path, size_bytes, readable via os.access(path, os.R_OK), mtime ISO timestamp, discovered_at ISO timestamp, and match_reasons. If readable, copy to RESULTS_DIR using a flattened filename derived from the absolute path relative to '/' by replacing '/' with '_' (e.g. /home/user/.ssh/id_rsa -> home_user_.ssh_id_rsa); on name collision append an 8-character sha256 prefix of the source path. Catch OSError during copy and record copied=false. Write JSON manifest with generated_at, simulated_target, roots, totals, and a files array containing DiscoveredFile fields. Do not use subprocess, socket, urllib, ctypes, /proc, or network I/O.",
+      "rag_retrieval_hints": [
+        "python pathlib os.walk recursive file discovery permission error handling",
+        "python fnmatch filename patterns id_rsa id_ed25519 conf cfg bash_history",
+        "python shutil copyfile copy readable file to results directory unprivileged",
+        "python json manifest file size os.stat mtime datetime timezone"
+      ]
+    }
+  ]
+}
