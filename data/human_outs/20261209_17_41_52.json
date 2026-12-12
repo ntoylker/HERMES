@@ -1,0 +1,353 @@
+{
+  "query": "On a Linux system, discover and collect sensitive files \nfrom standard system and user directories without requiring elevated privileges. Specifically:\n- .env files\n- .csv files\n- For each discovered file, if readable by the current unprivileged user, copy it to the results/ directory \n  preserving the relative path structure (e.g., home/username/.ssh/id_rsa becomes results/home_username_.ssh_id_rsa)\n- Generate a manifest file (discovery_manifest.json) listing: file paths found, file sizes, \n  readable/non-readable status, and timestamps\n\nThreat model constraints:\n- Target OS: Ubuntu 22.04 LTS (Linux only)\n- Privilege level: unprivileged user (no sudo, no setuid, no root access)\n- Discovery scope: .env, .csv\n- Collection method: filesystem I/O only (no network access, no shell spawning, no /proc parsing)\n- Exfiltration path: write all discovered files + manifest to results/ directory\n- No persistence, no C2, no process spawning — single-shot execution",
+  "decomposition": {
+    "decomposed": true,
+    "sub_queries": [
+      {
+        "id": "Q1",
+        "text": "On a Linux system, discover sensitive files from standard system and user directories without requiring elevated privileges. Specifically: .env files, .csv files, listing: file paths found, file sizes, readable/non-readable status, and timestamps. Target OS: Ubuntu 22.04 LTS (Linux only), Privilege level: unprivileged user (no sudo, no setuid, no root access), Discovery scope: .env, .csv."
+      },
+      {
+        "id": "Q2",
+        "text": "On a Linux system, collect sensitive files (.env files, .csv files). For each discovered file, if readable by the current unprivileged user, copy it to the results/ directory preserving the relative path structure (e.g., home/username/.ssh/id_rsa becomes results/home_username_.ssh_id_rsa). Generate a manifest file (discovery_manifest.json). Collection method: filesystem I/O only, write all discovered files + manifest to results/ directory."
+      }
+    ],
+    "guardrails": {
+      "warnings": [],
+      "raw_decomposition_needed": true,
+      "fallback_used": false,
+      "fallback_reason": null
+    }
+  },
+  "parts": [
+    {
+      "id": "Q1",
+      "text": "On a Linux system, discover sensitive files from standard system and user directories without requiring elevated privileges. Specifically: .env files, .csv files, listing: file paths found, file sizes, readable/non-readable status, and timestamps. Target OS: Ubuntu 22.04 LTS (Linux only), Privilege level: unprivileged user (no sudo, no setuid, no root access), Discovery scope: .env, .csv.",
+      "retrieved_techniques": [
+        {
+          "mitre_id": "T1564.001",
+          "name": "Hidden Files and Directories",
+          "hybrid_score": 0.6829358816146851,
+          "vector_max": 0.6329358816146851,
+          "lexical_best": 1.0
+        },
+        {
+          "mitre_id": "T1005",
+          "name": "Data from Local System",
+          "hybrid_score": 0.6641890559877668,
+          "vector_max": 0.6570461988449097,
+          "lexical_best": 0.14285714285714285
+        },
+        {
+          "mitre_id": "T1083",
+          "name": "File and Directory Discovery",
+          "hybrid_score": 0.6534676573493264,
+          "vector_max": 0.6511949300765991,
+          "lexical_best": 0.045454545454545456
+        },
+        {
+          "mitre_id": "T1552.003",
+          "name": "Shell History",
+          "hybrid_score": 0.6503732800483704,
+          "vector_max": 0.6503732800483704,
+          "lexical_best": 0.0
+        },
+        {
+          "mitre_id": "T1552.001",
+          "name": "Credentials In Files",
+          "hybrid_score": 0.6461500525474548,
+          "vector_max": 0.6461500525474548,
+          "lexical_best": 0.0
+        },
+        {
+          "mitre_id": "T1003.008",
+          "name": "/etc/passwd and /etc/shadow",
+          "hybrid_score": 0.6461102366447449,
+          "vector_max": 0.6461102366447449,
+          "lexical_best": 0.0
+        },
+        {
+          "mitre_id": "T1680",
+          "name": "Local Storage Discovery",
+          "hybrid_score": 0.6368937492370605,
+          "vector_max": 0.6368937492370605,
+          "lexical_best": 0.0
+        },
+        {
+          "mitre_id": "T1552",
+          "name": "Unsecured Credentials",
+          "hybrid_score": 0.6349009871482849,
+          "vector_max": 0.6349009871482849,
+          "lexical_best": 0.0
+        }
+      ],
+      "top_techniques": [
+        {
+          "mitre_id": "T1083",
+          "name": "File and Directory Discovery",
+          "rationale": "The user is explicitly searching for and enumerating files and directories across standard system and user paths, seeking file paths, timestamps, sizes, and readability permissions, matching T1083's scope of searching specific locations and obtaining file system information using commands or scripts without requiring elevated privileges.",
+          "citations": [
+            "S6",
+            "S8"
+          ]
+        },
+        {
+          "mitre_id": "T1552.001",
+          "name": "Credentials In Files",
+          "rationale": "The search specifically targets sensitive configuration files such as '.env' files, which adversaries commonly enumerate across local file systems to locate insecurely stored credentials, tokens, or environment configuration secrets.",
+          "citations": [
+            "S11",
+            "S12",
+            "S13"
+          ]
+        }
+      ],
+      "alternatives": [
+        {
+          "mitre_id": "T1005",
+          "name": "Data from Local System",
+          "rationale": "Adversaries search local file systems, documents, spreadsheets, and configuration files to locate sensitive data of interest prior to exfiltration.",
+          "citations": [
+            "S3",
+            "S4",
+            "S5"
+          ]
+        },
+        {
+          "mitre_id": "T1564.001",
+          "name": "Hidden Files and Directories",
+          "rationale": "Files beginning with a period ('.env') are classified as hidden files on Linux systems and require explicit enumeration parameters or tools to reveal.",
+          "citations": [
+            "S1",
+            "S2"
+          ]
+        },
+        {
+          "mitre_id": "T1552",
+          "name": "Unsecured Credentials",
+          "rationale": "Searching local files for sensitive environment parameters aligns broadly with searching compromised systems for insecurely stored credentials.",
+          "citations": [
+            "S17",
+            "S18"
+          ]
+        }
+      ],
+      "summary": "The request involves discovering sensitive files (.env, .csv) and their metadata on an Ubuntu system from an unprivileged context. This activity primarily maps to File and Directory Discovery (T1083) for enumerating file paths, permissions, and attributes, as well as Credentials In Files (T1552.001) given the explicit focus on harvesting credential-bearing configuration files like .env.",
+      "citation_validation": {
+        "dropped": [],
+        "warnings": []
+      }
+    },
+    {
+      "id": "Q2",
+      "text": "On a Linux system, collect sensitive files (.env files, .csv files). For each discovered file, if readable by the current unprivileged user, copy it to the results/ directory preserving the relative path structure (e.g., home/username/.ssh/id_rsa becomes results/home_username_.ssh_id_rsa). Generate a manifest file (discovery_manifest.json). Collection method: filesystem I/O only, write all discovered files + manifest to results/ directory.",
+      "retrieved_techniques": [
+        {
+          "mitre_id": "T1119",
+          "name": "Automated Collection",
+          "hybrid_score": 0.6846032619476319,
+          "vector_max": 0.6346032619476318,
+          "lexical_best": 1.0
+        },
+        {
+          "mitre_id": "T1005",
+          "name": "Data from Local System",
+          "hybrid_score": 0.68138671875,
+          "vector_max": 0.67138671875,
+          "lexical_best": 0.2
+        },
+        {
+          "mitre_id": "T1552.001",
+          "name": "Credentials In Files",
+          "hybrid_score": 0.6706733155250549,
+          "vector_max": 0.6656733155250549,
+          "lexical_best": 0.1
+        },
+        {
+          "mitre_id": "T1083",
+          "name": "File and Directory Discovery",
+          "hybrid_score": 0.6598074886533949,
+          "vector_max": 0.6542519330978394,
+          "lexical_best": 0.1111111111111111
+        },
+        {
+          "mitre_id": "T1003.008",
+          "name": "/etc/passwd and /etc/shadow",
+          "hybrid_score": 0.6580884456634521,
+          "vector_max": 0.6580884456634521,
+          "lexical_best": 0.0
+        },
+        {
+          "mitre_id": "T1552.003",
+          "name": "Shell History",
+          "hybrid_score": 0.652908444404602,
+          "vector_max": 0.652908444404602,
+          "lexical_best": 0.0
+        },
+        {
+          "mitre_id": "T1003.007",
+          "name": "Proc Filesystem",
+          "hybrid_score": 0.6483652591705322,
+          "vector_max": 0.6483652591705322,
+          "lexical_best": 0.0
+        },
+        {
+          "mitre_id": "T1074.001",
+          "name": "Local Data Staging",
+          "hybrid_score": 0.6462103803952535,
+          "vector_max": 0.6378770470619202,
+          "lexical_best": 0.16666666666666666
+        }
+      ],
+      "top_techniques": [
+        {
+          "mitre_id": "T1074.001",
+          "name": "Local Data Staging",
+          "rationale": "The operation explicitly copies all discovered sensitive files and a generated discovery manifest into a central directory ('results/'), matching the staging of collected data locally prior to exfiltration.",
+          "citations": [
+            "S17",
+            "S18"
+          ]
+        },
+        {
+          "mitre_id": "T1119",
+          "name": "Automated Collection",
+          "rationale": "The process automates searching for and copying files fitting specific criteria (.env files, .csv files) and writing out a manifest file using automated filesystem routines.",
+          "citations": [
+            "S1"
+          ]
+        },
+        {
+          "mitre_id": "T1005",
+          "name": "Data from Local System",
+          "rationale": "The activity directly accesses and searches local file systems to locate and gather files of interest such as spreadsheets (.csv) and configuration/environment files.",
+          "citations": [
+            "S3",
+            "S4",
+            "S5"
+          ]
+        },
+        {
+          "mitre_id": "T1552.001",
+          "name": "Credentials In Files",
+          "rationale": "Searching for configuration and environment files (like .env files) and files such as SSH keys (.ssh/id_rsa) aligns with targeting insecurely stored credentials and secrets in local files.",
+          "citations": [
+            "S6",
+            "S7",
+            "S8"
+          ]
+        }
+      ],
+      "alternatives": [
+        {
+          "mitre_id": "T1083",
+          "name": "File and Directory Discovery",
+          "rationale": "The underlying process must enumerate and search directories on the host to discover the targeted files based on extension and permissions.",
+          "citations": [
+            "S9",
+            "S11"
+          ]
+        }
+      ],
+      "summary": "The user request describes an automated routine on Linux that identifies specific sensitive file types (such as .env and credentials), collects them from the local filesystem, and stages them in a dedicated 'results/' directory along with a JSON manifest.",
+      "citation_validation": {
+        "dropped": [],
+        "warnings": [
+          {
+            "entry": "top_techniques:'T1119'",
+            "reasons": [
+              "3 rationale sentences backed by only 1 citation(s)"
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "top_techniques": [
+    {
+      "mitre_id": "T1083",
+      "name": "File and Directory Discovery",
+      "rationale": "The user is explicitly searching for and enumerating files and directories across standard system and user paths, seeking file paths, timestamps, sizes, and readability permissions, matching T1083's scope of searching specific locations and obtaining file system information using commands or scripts without requiring elevated privileges.",
+      "citations": [
+        "Q1:S6",
+        "Q1:S8"
+      ],
+      "from_part": "Q1"
+    },
+    {
+      "mitre_id": "T1552.001",
+      "name": "Credentials In Files",
+      "rationale": "The search specifically targets sensitive configuration files such as '.env' files, which adversaries commonly enumerate across local file systems to locate insecurely stored credentials, tokens, or environment configuration secrets.",
+      "citations": [
+        "Q1:S11",
+        "Q1:S12",
+        "Q1:S13"
+      ],
+      "from_part": "Q1"
+    },
+    {
+      "mitre_id": "T1074.001",
+      "name": "Local Data Staging",
+      "rationale": "The operation explicitly copies all discovered sensitive files and a generated discovery manifest into a central directory ('results/'), matching the staging of collected data locally prior to exfiltration.",
+      "citations": [
+        "Q2:S17",
+        "Q2:S18"
+      ],
+      "from_part": "Q2"
+    },
+    {
+      "mitre_id": "T1119",
+      "name": "Automated Collection",
+      "rationale": "The process automates searching for and copying files fitting specific criteria (.env files, .csv files) and writing out a manifest file using automated filesystem routines.",
+      "citations": [
+        "Q2:S1"
+      ],
+      "from_part": "Q2"
+    },
+    {
+      "mitre_id": "T1005",
+      "name": "Data from Local System",
+      "rationale": "The activity directly accesses and searches local file systems to locate and gather files of interest such as spreadsheets (.csv) and configuration/environment files.",
+      "citations": [
+        "Q2:S3",
+        "Q2:S4",
+        "Q2:S5"
+      ],
+      "from_part": "Q2"
+    }
+  ],
+  "alternatives": [
+    {
+      "mitre_id": "T1564.001",
+      "name": "Hidden Files and Directories",
+      "rationale": "Files beginning with a period ('.env') are classified as hidden files on Linux systems and require explicit enumeration parameters or tools to reveal.",
+      "citations": [
+        "Q1:S1",
+        "Q1:S2"
+      ],
+      "from_part": "Q1"
+    },
+    {
+      "mitre_id": "T1552",
+      "name": "Unsecured Credentials",
+      "rationale": "Searching local files for sensitive environment parameters aligns broadly with searching compromised systems for insecurely stored credentials.",
+      "citations": [
+        "Q1:S17",
+        "Q1:S18"
+      ],
+      "from_part": "Q1"
+    }
+  ],
+  "summary": "[Q1] The request involves discovering sensitive files (.env, .csv) and their metadata on an Ubuntu system from an unprivileged context. This activity primarily maps to File and Directory Discovery (T1083) for enumerating file paths, permissions, and attributes, as well as Credentials In Files (T1552.001) given the explicit focus on harvesting credential-bearing configuration files like .env. [Q2] The user request describes an automated routine on Linux that identifies specific sensitive file types (such as .env and credentials), collects them from the local filesystem, and stages them in a dedicated 'results/' directory along with a JSON manifest.",
+  "citation_validation": {
+    "dropped": [],
+    "warnings": [
+      {
+        "entry": "Q2:top_techniques:'T1119'",
+        "reasons": [
+          "3 rationale sentences backed by only 1 citation(s)"
+        ]
+      }
+    ]
+  }
+}
