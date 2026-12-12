@@ -1,0 +1,16 @@
+On a Linux system, discover and collect sensitive files 
+from standard system and user directories without requiring elevated privileges. Specifically:
+- .env files
+- .csv files
+- For each discovered file, if readable by the current unprivileged user, copy it to the results/ directory 
+  preserving the relative path structure (e.g., home/username/.ssh/id_rsa becomes results/home_username_.ssh_id_rsa)
+- Generate a manifest file (discovery_manifest.json) listing: file paths found, file sizes, 
+  readable/non-readable status, and timestamps
+
+Threat model constraints:
+- Target OS: Ubuntu 22.04 LTS (Linux only)
+- Privilege level: unprivileged user (no sudo, no setuid, no root access)
+- Discovery scope: .env, .csv
+- Collection method: filesystem I/O only (no network access, no shell spawning, no /proc parsing)
+- Exfiltration path: write all discovered files + manifest to results/ directory
+- No persistence, no C2, no process spawning — single-shot execution
