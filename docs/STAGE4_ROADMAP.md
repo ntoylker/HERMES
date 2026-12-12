@@ -4,9 +4,10 @@ Status (updated 2026-12-04): **partly built.** Stage 4 today is Stage 4a (static
 import-only execution gate) and a Tier 2 prototype: a sealed, snapshot-reverted KVM VM under Tracee eBPF capture,
 driven by the `tier2/` package (host orchestrator, deterministic rules, a first-form validation-profile registry with
 12 categories, decoy/canary fixtures, and per-category observation checks reported as observed / not_observed /
-untestable). Still **unbuilt**: the §6 verdict/label, the §4 fake-service network or lab peer (so C2 round-trip, remote
-command execution, delivery to a sink and persistence re-execution are `untestable`), rung 3.5, and any validation of
-the oracle thresholds beyond the benign probes. The VM's setup, build/patch history and operational detail live in the
+untestable). Still **unbuilt**: the §6 verdict/label, rung 3.5, and any validation of the oracle thresholds beyond the
+benign probes. **Built 2026-12-09:** the §4 fake network -- a second "peer" VM that answers any address and port inside the
+sealed lab (opt-in `--fakenet`; [STAGE4_TIER2_FAKENET_DESIGN.md](STAGE4_TIER2_FAKENET_DESIGN.md)); without it C2 round-trip, delivery
+to a sink and the peer-side lateral check stay `untestable`, with it they are answered (persistence re-execution is still `untestable`). The VM's setup, build/patch history and operational detail live in the
 companion doc [STAGE4_TIER2_SETUP.md](STAGE4_TIER2_SETUP.md), and the categories, decoys and oracles in
 [STAGE4_TIER2_CATEGORIES.md](STAGE4_TIER2_CATEGORIES.md); this doc stays design/status-level. The §7 institutional
 sign-off was obtained 2026-11-16; the first generated sample ran in the VM that day via direct SSH, and since
@@ -130,6 +131,8 @@ Isolation alone is necessary but **not sufficient**. Sealed detonation also requ
   its behavior so it can be observed, use a **self-contained fake-service network** (e.g. INetSim/FakeNet
   simulating DNS/HTTP/etc.) or a **lab-controlled paired peer** — never a real endpoint. This is what lets
   the project observe "it tried to connect and hand off a session" without any real peer existing.
+  *(Built 2026-12-09 as both: the peer VM is the sample VM's gateway, runs INetSim plus a DNS responder, a catch-all recorder and an
+  upload-only ssh account, and is proven contained before every run -- STAGE4_TIER2_FAKENET_DESIGN.md.)*
 - **Snapshot + rollback**, so each detonation starts clean and leaves nothing.
 - **A disposable/air-gapped host** dedicated to detonation, with a kill-switch and hard time/resource caps.
   *(What's actually been built, per §10 and STAGE4_TIER2_SETUP.md §1: a disposable, network-isolated guest
@@ -234,7 +237,8 @@ Rung 4 means deliberately detonating code intended to be malicious. Before any o
    suggested: `c2_transport` (sealed peer/fake-service) and `credential_access` (canary decoy). The registry
    schema and these two profiles are the primary research artifact. *(2026-12-04: built in first form — 12 categories
    rather than two, in `tier2/profiles.py`; §10.)*
-3. **Stand up one contained detonation environment** (§4) with no-egress + fake-service + snapshots, gated by
+3. **Stand up one contained detonation environment** (§4) with no-egress + fake-service + snapshots *(fake-service built
+   2026-12-09: `--fakenet`)*, gated by
    the §7 sign-off. Validate containment with a benign probe before any real sample. *(Status as of
    2026-11-18 — per §10's progress log and STAGE4_TIER2_SETUP.md: no-egress networking and snapshot/
    rollback are both built and empirically verified; the §7 sign-off is obtained (2026-11-16); one real
@@ -397,9 +401,9 @@ now lives in the dedicated companion doc, [STAGE4_TIER2_SETUP.md](STAGE4_TIER2_S
 - **§3's validation-profile registry exists in first form:** `tier2/profiles.py` (12 categories keyed to the `task_type`
   values the planner actually emits, plus sample-level Linux malware families), `tier2/guest/decoys.py` (canary/decoy
   fixtures and filesystem diff, the §3 "prefer canary oracles" idea) and opt-in rule families in `tier2/rules.py`. Each
-  oracle check is observed / not_observed / **untestable** (C2 round-trip, remote command execution, delivery to a sink
-  and persistence re-execution cannot be exhibited until the §4 fake-service network or a lab peer exists). It still
-  emits no §6 verdict.
+  oracle check is observed / not_observed / **untestable** (C2 round-trip, delivery to a sink and the peer-side lateral check
+  need the §4 lab peer: answered in a `--fakenet` run, `untestable` otherwise; persistence re-execution cannot be exhibited yet).
+  It still emits no §6 verdict.
 - **Verified on the real guest** with a known-good control and a known-bad probe per oracle (§9 "oracle fairness"), and
   `python -m tier2.selfaudit` (12/12 on 2026-12-08) checks against ground truth that does not come from Tracee or the
   rules: the snapshot revert removes planted markers and `boot_id` changes, the guest has no egress and reaches nothing on the

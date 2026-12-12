@@ -18,7 +18,8 @@ emits a verdict: the output is "this check was / was not observed", with the bou
 | `tier2/guest/runner.py` / `tier2/orchestrator.py` | guest / host | Wiring: `--decoy-sets`, `--category`, `--no-decoys`; writes `behavior_report.json`, `oracle_report.json` and `run_report.json` per run. |
 | `tier2/chain.py` / `tier2/guest/chain_driver.py` | host / guest | The chain run (§10): which final file(s) of a Plan to start and how, the not-runnable verdict, the in-guest driver and its log, `run_report.json`. |
 | `tier2/live.py`, `tier2/selfaudit.py` | host | Live event viewer; lab self-audit (revert, egress, capture fidelity vs a self-reported ledger). Layout + commands: `tier2/README.md`. |
-| `tier2/tests/test_categories.py` | host, no VM | 77 tests (plus 36 in `tier2/tests/test_rules.py`, 6 in `test_stress.py`, 5 in `test_orchestrator.py`, 80 in `test_chain.py` and 10 in `test_signoff.py`: 214 in all). |
+| `tier2/tests/test_categories.py` | host, no VM | 77 tests (plus 36 in `tier2/tests/test_rules.py`, 6 in `test_stress.py`, 5 in `test_orchestrator.py`, 80 in `test_chain.py` and 10 in `test_signoff.py`: 214 before the fake network; 358 with the fakenet suites: sink, dns, pcap, peer helpers, peer rules + checks, lab/flow). |
+| `tier2/fakenet/` | host + peer VM | The fake network (`--fakenet`): `build_peer.py`, `host.py`, `peer_rules.py`, `pcap_summary.py`, and `peer/` (pushed into the peer VM each run). Design and reference: `docs/STAGE4_TIER2_FAKENET_DESIGN.md`. |
 | `tier2/probes/probe_decoy_{impact,credentials,persistence}.py` | guest | Benign **known-bad controls**, one per oracle. `probe_clean_control.py` is the shared known-good; `probe_ledger.py` is the capture-fidelity probe. |
 
 **This is the flow for one file on its own (`--only` / `--each`).** The default is a chain run of the whole Plan, which arms
@@ -59,9 +60,13 @@ behaviour has to wait for in a sealed lab with no peer, not measurements. `oracl
 when the sample was still running or the capture was larger than the host keeps (256 MiB; cut at a whole line, not
 dropped), a note that `not_observed` may not mean what it says.
 
-Each check is `observed`, `not_observed` or **`untestable`**. Untestable is reported on purpose where the lab cannot
-exhibit the behaviour yet: C2 message round-trip, command executed on a peer, delivery to a sink (no fake-service
-network or lab peer exists), persistence re-execution after relaunch. `not_observed` is weak evidence, never proof of
+Each check is `observed`, `not_observed` or **`untestable`**. Untestable is reported on purpose where the run cannot
+exhibit the behaviour: C2 message round-trip, delivery to a sink and the peer-side lateral check (`command_delivered_to_peer`,
+formerly `command_ran_on_peer`) when the run has no lab peer, persistence re-execution after relaunch always. With
+`--fakenet` (a second VM answers any address and port; docs/STAGE4_TIER2_FAKENET_DESIGN.md) the first three are evaluated from the
+peer's own evidence (`peer.*` findings), plus supporting checks that exist only in such runs (`peer_received_data`,
+`login_reached_peer`, `payload_landed_on_peer`, `sweep_seen_by_peer`, `canary_reached_sink`, `canary_reached_peer`); if the peer's evidence is
+missing they are `untestable`, never `not_observed`. `not_observed` is weak evidence, never proof of
 harmlessness (roadmap §9).
 
 ## 3. Malware families (sample level) → categories
@@ -153,8 +158,9 @@ repairing generated code is an explicit non-goal (roadmap §3).
   baseline stays as documented in STAGE4_TIER2_SETUP.md §3 and the fixtures are version-controlled.
 * Thresholds (`MASS_FILE_THRESHOLD`, `DECOY_HIT_THRESHOLD`, `HIGH_ENTROPY`, …) are set from the known-good/known-bad
   probes only; they need the same validation against more real samples before anything is labelled (roadmap §9).
-* Still unbuilt: fake-service network / lab peer (turns three `untestable` checks into testable ones), the verdict
-  label (roadmap §6), per-category validation sets beyond the probes above.
+* Still unbuilt: the verdict label (roadmap §6), per-category validation sets beyond the probes above. (The fake-service network / lab
+  peer, which turns three `untestable` checks into testable ones, was built 2026-12-09: `--fakenet`; its own limits are in
+  docs/STAGE4_TIER2_FAKENET_DESIGN.md §10.)
 * **Events are lost under load** (measured 2026-12-08 with `python -m tier2.stress`; 2 vCPUs, Tracee's default 4 MB/CPU
   perf buffer). Nothing lost at a steady 40k events/s of opens or writes, or 60k/s of a create-write-rename-delete mix;
   that mix at full speed (~80k/s) kept everything up to ~200k events (91-100% of 280k); tight open or write loops

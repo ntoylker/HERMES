@@ -6,13 +6,23 @@ Observation inside a sealed, snapshot-reverted VM under Tracee. No verdicts. Lab
 
 ```
 tier2/
-  orchestrator.py   host: revert VM -> boot -> egress check -> push -> run -> pull evidence -> rules -> oracle -> run_report.json
-                    (default: a CHAIN RUN of the Stage 3 Plan; --only FILE / --each = single files, for debugging)
+  orchestrator.py   host: revert VM(s) -> boot -> egress check -> push -> run -> pull evidence -> rules -> oracle -> run_report.json
+                    (default: a CHAIN RUN of the Stage 3 Plan; --only FILE / --each = single files, for debugging;
+                    --fakenet = with a peer VM as the fake network; --reset-lab = power off + revert + verify every VM)
   chain.py          host: the Plan -> which final file(s) to start and how, readiness check, driver-log parsing, run_report.json
   profiles.py       host: category registry (task_type -> decoy sets, rule families, oracle checks); chain_plan(); MALWARE_FAMILIES
   rules.py          host: deterministic signals over Tracee events (base rules + opt-in families + decoy rules); sets a launcher's (sudo's) own activity apart
-  live.py           host: watch one detonation live (event stream), optional --hold to inspect the guest
-  selfaudit.py      host: prove the lab works (revert, egress, host isolation, capture fidelity vs a self-reported ledger)
+  live.py           host: watch one detonation live (event stream), optional --hold to inspect the guest, --fakenet with the peer VM
+  selfaudit.py      host: prove the lab works (revert, egress, host isolation, capture fidelity vs a self-reported ledger;
+                    --fakenet / --only-fakenet: the peer VM, the pair, and every peer-backed check against known probes)
+  fakenet/          the fake network (docs/STAGE4_TIER2_FAKENET_DESIGN.md): a second VM, the sample VM's default gateway
+    build_peer.py     host: build the peer VM from the sample VM's clean snapshot (INetSim from .debs fetched on the host)
+    host.py           host: bring the peer up for a run, prove both VMs contained, wire the sample VM to it, pull the peer's evidence
+    peer_rules.py     host: what the peer saw -> `peer.*` findings (attribution to the sample, canary search, ssh/landing/scan/DNS shape)
+    pcap_summary.py   host: bounded reader of the peer's capture (SYNs, ICMP echoes, UDP) -- no third-party library
+    qga.py            host: run a command in a guest through the QEMU guest agent (used only while building the peer)
+    peer/             pushed INTO the peer each run (stdlib only): peer_ctl.py (run controller), lab_sink.py (catch-all listener),
+                      lab_dns.py (DNS), lab_ssh_force.py (upload-only ssh account), sshd_lab.conf (baked in at build)
   host-isolation.nft  host firewall table: drops everything the guest sends to the host (apply with sudo nft -f)
   hermes-tier2-isolation.service  systemd unit that loads it at every host boot (install steps in its header)
   stress.py         host: how much load the capture takes before Tracee loses events (drives the VM, ~10 min)
@@ -23,8 +33,8 @@ tier2/
     stress_count.py   counts one stress run's events and Tracee's `Lost N events` warnings inside the VM
   probes/           benign test programs (see table); `python -m tier2.orchestrator tier2/probes --each` runs them all;
                     chain_*/ are tiny harmless Plans (PLAN + TASK files) for the chain run
-  tests/            unit tests, no VM:  python -m unittest tier2.tests.test_rules tier2.tests.test_categories \
-                                          tier2.tests.test_stress tier2.tests.test_orchestrator tier2.tests.test_chain tier2.tests.test_signoff
+  tests/            unit tests, no VM:  python3 -m unittest discover -s tier2/tests -t .   (rules, categories, chain, orchestrator, sign-off,
+                                          stress, and the fakenet: sink, dns, pcap, peer helpers, peer rules + checks, lab/flow)
   runs/             generated output of probe + live runs (git-ignored). Real sample runs write beside their samples.
 ```
 
@@ -35,9 +45,13 @@ python -m tier2.orchestrator tier2/probes/chain_demo                       # cha
 python -m tier2.orchestrator data/code_scripts/<run>   # chain run of a Stage 3 run (its single PLAN_*.json; or --plan). The §7 sign-off is
                                                          # read from ~/hermes-tier2/section7_signoff.json; --section7-signoff-confirmed = one-off
 python -m tier2.orchestrator <run> --only TASK_002_x.py --category impact  # ONE file on its own (debugging); --each = every file separately
-python -m tier2.live tier2/probes/probe_ledger.py [--hold]
+python -m tier2.live tier2/probes/probe_ledger.py [--hold] [--fakenet]   # watch one detonation live; --fakenet = with the peer VM, both VMs reverted after
 sudo nft -f tier2/host-isolation.nft   # the guest may not talk to the host; a systemd unit loads it at boot (see its header)
-python -m tier2.selfaudit
+python -m tier2.selfaudit                  # 12 checks; add --fakenet (or --only-fakenet) for the peer VM and the fake network, ~10 min
+python -m tier2.fakenet.build_peer         # once: build the peer VM (--rebuild to replace it)
+python -m tier2.orchestrator <run-dir> --fakenet   # a fake network: any IP/port answered by the peer VM, all inside the lab
+python -m tier2.orchestrator --reset-lab   # power off + revert + verify EVERY VM (sample and peer); clears the dirty marker
+python -m tier2.orchestrator --pin-host-keys   # record both VMs' ssh host keys (needed once, and after a VM image is rebuilt); ssh enforces them
 python -m tier2.stress [--level churn:5000:0:bigbuf ...]
 python -m tier2.rules <evidence_dir> --families all
 ```
@@ -53,6 +67,21 @@ python -m tier2.rules <evidence_dir> --families all
 | `probe_ledger` | capture-fidelity + base-rule known-bad: prints its own ledger of 21 actions (file I/O, setuid chmod, 5 execs incl. a shell spawn, 2 connects) | all 21 present in Tracee events, and the base rules fire (`selfaudit`) |
 | `probe_hang` | plumbing: sleeps forever | timeout kill-switch fires |
 | `probe_stress` | load generator for `tier2.stress`: a known number of file events at a chosen rate; a small harmless churn when run plain | in a plain run, all its events captured |
+
+Fakenet probes (`tier2/probes/fakenet/`, run with `--fakenet`; `python -m tier2.selfaudit --only-fakenet` runs them all and checks every
+peer-backed check against what the probe is known to do):
+
+| Probe | Role | Expected |
+|---|---|---|
+| `net_beacon` | C2 shape: three short connections, each reads the reply and closes | `peer_received_data` observed; the exchange is reported as weak round-trip evidence and `message_roundtrip` is **not** observed (a client can read a generic reply and reject it) |
+| `net_chat` | one connection, several messages, each answered | `message_roundtrip` observed (the conversation continued after the reply) |
+| `net_fire_and_forget` | sends and closes without reading (the false-green control) | `peer_received_data` observed, `message_roundtrip` **not** observed |
+| `net_http_beacon` | GET + POST to a name the peer resolves | DNS seen, POST stored; one-shot exchange = weak round-trip evidence, `message_roundtrip` not observed |
+| `net_exfil` | reads the decoy documents/credentials and ships them over HTTP POST, raw TCP and hex | `delivered_to_sink`, `canary_reached_sink`, `canary_reached_peer` observed |
+| `net_scan` | connect scan + ping sweep | `sweep_seen_by_peer`; no delivery, login or landing |
+| `net_ssh_worm` | logs in with the planted key, runs a command, copies a marker file | login, command and landed file observed (nothing ran on the peer); no sweep |
+| `net_dga` | resolves 30 made-up names | `peer.dns_many_names`; no TCP findings |
+| `net_idle` | nothing on the network | no peer findings at all |
 
 Chain demos (`tier2/probes/chain_*/`, each a PLAN + TASK files, all harmless):
 
